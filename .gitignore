@@ -1,0 +1,8 @@
+/target
+**/*.rs.bk
+.env
+.DS_Store
+*.log
+/logs/
+/data/
+.fleet-pids
