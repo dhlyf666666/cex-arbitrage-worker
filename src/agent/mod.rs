@@ -1,0 +1,336 @@
+pub mod lease_fencer;
+pub mod outbox;
+pub mod sys_metrics;
+
+use std::collections::HashSet;
+use std::time::Duration;
+
+use chrono::Utc;
+use rust_decimal_macros::dec;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tracing::{info, warn};
+
+use crate::agent::sys_metrics::sample_os_process_metrics;
+use crate::market::rtt_prober::ExchangeRttProber;
+use crate::market::simulator::InjectedScenario;
+use crate::node::WorkerExecutionNode;
+use crate::types::{
+    ExchangeId, WorkerCommandSyncResponse, WorkerHeartbeatRequest, WorkerRegisterRequest,
+    WorkerTelemetryAckResponse, WorkerTelemetryPushRequest,
+};
+
+pub const CLUSTER_TOKEN_HEADER: &str = "x-cluster-node-token";
+
+#[derive(Debug, Clone)]
+pub struct WorkerAgentConfig {
+    pub node_id: String,
+    pub hostname: String,
+    pub region: String,
+    pub zone: String,
+    pub listen_addr: String,
+    pub control_url: String,
+    pub cluster_secret: String,
+    pub worker_shards: usize,
+    pub tags: Vec<String>,
+}
+
+/// Autonomous Control-Plane lease synchronization, live RTT heartbeat, & resilient outbox telemetry agent.
+pub fn spawn_worker_control_agent(
+    cfg: WorkerAgentConfig,
+    node: WorkerExecutionNode,
+    rtt_prober: ExchangeRttProber,
+    mut shutdown: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    node.set_paused(true);
+
+    tokio::spawn(async move {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(2_500))
+            .build()
+            .unwrap_or_default();
+
+        let base = cfg.control_url.trim_end_matches('/').to_string();
+        let reg_url = format!("{}/api/v1/cluster/internal/register", base);
+        let hb_url = format!("{}/api/v1/cluster/internal/heartbeat", base);
+        let tel_url = format!("{}/api/v1/cluster/internal/telemetry", base);
+
+        let mut registered = false;
+        let mut ticker = tokio::time::interval(Duration::from_millis(1_500));
+
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                _ = ticker.tick() => {
+                    let now_ms = Utc::now().timestamp_millis();
+                    let live_latencies = rtt_prober.snapshot();
+
+                    if !registered {
+                        let reg_payload = WorkerRegisterRequest {
+                            node_id: cfg.node_id.clone(),
+                            hostname: cfg.hostname.clone(),
+                            region: cfg.region.clone(),
+                            zone: cfg.zone.clone(),
+                            listen_addr: cfg.listen_addr.clone(),
+                            worker_shards: cfg.worker_shards,
+                            venue_latencies: live_latencies,
+                            tags: cfg.tags.clone(),
+                            binary_version: env!("CARGO_PKG_VERSION").to_string(),
+                        };
+                        match client
+                            .post(&reg_url)
+                            .header(CLUSTER_TOKEN_HEADER, &cfg.cluster_secret)
+                            .json(&reg_payload)
+                            .send()
+                            .await
+                        {
+                            Ok(resp) if resp.status().is_success() => {
+                                if let Ok(sync) = resp.json::<WorkerCommandSyncResponse>().await {
+                                    registered = true;
+                                    node.fencer.acquire_or_renew(sync.node_lease_epoch, sync.lease_expires_at_ms);
+                                    apply_control_plane_sync(&node, &sync);
+                                    info!(
+                                        node_id = %cfg.node_id,
+                                        epoch = sync.node_lease_epoch,
+                                        leased_strategies = sync.assigned_leases.len(),
+                                        "Registered with arb-admin-api and acquired monotonic fencing lease"
+                                    );
+                                }
+                            }
+                            Ok(resp) => {
+                                warn!(node_id = %cfg.node_id, status = %resp.status(), "Control-Plane registration rejected");
+                            }
+                            Err(err) => {
+                                warn!(node_id = %cfg.node_id, error = %err, "Waiting for arb-admin-api at {}", base);
+                            }
+                        }
+                    } else {
+                        // 1. Flush buffered Outbox fills & opportunities if present
+                        if !node.outbox.is_empty() {
+                            let (batch_opps, batch_execs) = node.outbox.pending_batch();
+                            let tel_req = WorkerTelemetryPushRequest {
+                                node_id: cfg.node_id.clone(),
+                                node_lease_epoch: node.fencer.current_epoch(),
+                                opportunities: batch_opps,
+                                executions: batch_execs,
+                                realized_pnl_usd: node.cumulative_pnl_usd(),
+                                current_exposure_usd: node.portfolio.total_perp_exposure_usd(&node.store).round_dp(2),
+                                processed_ticks_total: node.processed_ticks_total(),
+                                active_ws_streams: node.active_ws_streams_count(),
+                            };
+
+                            if let Ok(resp) = client
+                                .post(&tel_url)
+                                .header(CLUSTER_TOKEN_HEADER, &cfg.cluster_secret)
+                                .json(&tel_req)
+                                .send()
+                                .await
+                            {
+                                if let Ok(ack) = resp.json::<WorkerTelemetryAckResponse>().await {
+                                    if ack.ok {
+                                        node.outbox.clear_flushed();
+                                    } else if ack.stale_lease_fenced {
+                                        warn!(
+                                            node_id = %cfg.node_id,
+                                            stale_epoch = node.fencer.current_epoch(),
+                                            expected = ack.expected_lease_epoch,
+                                            "SPLIT-BRAIN FENCE: Stale lease epoch rejected (HTTP 409)! Entering Safe-Hold and re-registering."
+                                        );
+                                        node.fencer.fence_immediately();
+                                        node.set_paused(true);
+                                        node.outbox.clear_flushed();
+                                        registered = false;
+                                    }
+                                }
+                            }
+                        }
+
+                        // 2. Heartbeat & Lease Renewal
+                        let (cpu_usage_pct, memory_mb) = sample_os_process_metrics();
+                        let hb_req = WorkerHeartbeatRequest {
+                            node_id: cfg.node_id.clone(),
+                            cpu_usage_pct,
+                            memory_mb,
+                            worker_shards: node.cluster.shard_count(),
+                            active_ws_streams: node.active_ws_streams_count(),
+                            venue_latencies: live_latencies,
+                            processed_ticks_total: node.processed_ticks_total(),
+                            opportunities_total: node.opportunities_total(),
+                            fills_total: node.fills_total(),
+                            realized_pnl_usd: node.cumulative_pnl_usd(),
+                            current_exposure_usd: node.portfolio.total_perp_exposure_usd(&node.store).round_dp(2),
+                            outbox_buffered: node.outbox.len(),
+                            in_flight_legs: 0,
+                        };
+
+                        match client
+                            .post(&hb_url)
+                            .header(CLUSTER_TOKEN_HEADER, &cfg.cluster_secret)
+                            .json(&hb_req)
+                            .send()
+                            .await
+                        {
+                            Ok(resp) if resp.status().is_success() => {
+                                if let Ok(sync) = resp.json::<WorkerCommandSyncResponse>().await {
+                                    node.fencer.acquire_or_renew(sync.node_lease_epoch, sync.lease_expires_at_ms);
+                                    apply_control_plane_sync(&node, &sync);
+                                }
+                            }
+                            Ok(_) => {
+                                registered = false;
+                            }
+                            Err(_) => {
+                                if !node.fencer.is_lease_valid(now_ms) {
+                                    if !node.is_paused() {
+                                        warn!(
+                                            node_id = %cfg.node_id,
+                                            "Lease TTL expired while Control-Plane unreachable -> Autonomous Safe-Hold engaged!"
+                                        );
+                                    }
+                                    node.set_paused(true);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn apply_control_plane_sync(node: &WorkerExecutionNode, sync: &WorkerCommandSyncResponse) {
+    let mut leased_symbols: HashSet<String> = HashSet::new();
+    let mut has_spatial = false;
+    let mut has_funding = false;
+    let mut has_tri = false;
+    let mut has_dislocation = false;
+    let mut strategy_bindings: Vec<(String, Vec<String>)> = Vec::new();
+
+    for lease in &sync.assigned_leases {
+        if !lease.enabled || sync.drain_requested {
+            continue;
+        }
+        strategy_bindings.push((lease.instance_id.clone(), lease.symbols.clone()));
+        for sym in &lease.symbols {
+            leased_symbols.insert(sym.clone());
+        }
+        match lease.archetype_key.as_str() {
+            "spatial_taker_taker" | "spatial_maker_taker" | "vip_volume_rebalance_assist" => {
+                has_spatial = true;
+            }
+            "derivatives_funding_lifecycle" => {
+                has_funding = true;
+            }
+            "auto_graph_triangular" => {
+                has_tri = true;
+            }
+            "dislocation_wick_sniper" => {
+                has_dislocation = true;
+            }
+            _ => {
+                has_spatial = true;
+            }
+        }
+    }
+
+    let quota = sync.risk_quota.clone();
+    let mut active_syms_vec: Vec<String> = leased_symbols.into_iter().collect();
+    active_syms_vec.sort();
+    if has_tri && !active_syms_vec.contains(&"ETH/BTC".to_string()) {
+        active_syms_vec.push("ETH/BTC".to_string());
+    }
+
+    let _ = node.config_mgr.update_with(false, |cfg| {
+        if !active_syms_vec.is_empty() {
+            cfg.symbols = active_syms_vec.clone();
+            cfg.strategies.spatial.symbols = active_syms_vec
+                .iter()
+                .filter(|s| s.ends_with("/USDT"))
+                .cloned()
+                .collect();
+            cfg.strategies.funding.symbols = cfg.strategies.spatial.symbols.clone();
+            cfg.strategies.dislocation.symbols = cfg.strategies.spatial.symbols.clone();
+        }
+        cfg.strategies.spatial.enabled = has_spatial;
+        cfg.strategies.funding.enabled = has_funding;
+        cfg.strategies.triangular.enabled = has_tri;
+        cfg.strategies.dislocation.enabled = has_dislocation;
+
+        cfg.risk.max_order_notional_usd = quota.max_order_notional_usd;
+        cfg.risk.max_total_exposure_usd = quota.allocated_exposure_quota_usd;
+        cfg.risk.max_daily_drawdown_usd = quota.allocated_drawdown_budget_usd;
+        Ok(())
+    });
+
+    node.rebuild_shard_index(&active_syms_vec, &strategy_bindings);
+
+    if quota.global_kill_switch {
+        if !node.risk_engine.is_circuit_breaker_active() {
+            node.risk_engine.trip_circuit_breaker(
+                quota
+                    .global_kill_reason
+                    .unwrap_or_else(|| "Cluster-wide global kill switch".to_string()),
+            );
+        }
+    } else if node.risk_engine.is_circuit_breaker_active() {
+        node.risk_engine.reset_circuit_breaker();
+    }
+
+    let should_pause = sync.drain_requested
+        || quota.global_trading_paused
+        || quota.global_kill_switch
+        || sync.assigned_leases.is_empty();
+    node.set_paused(should_pause);
+
+    if !should_pause && !sync.pending_sim_scenarios.is_empty() {
+        node.risk_engine.clear_cooldown();
+        for sc in &sync.pending_sim_scenarios {
+            match sc.as_str() {
+                "spatial" => node.sim_controller.inject(
+                    InjectedScenario::SpatialDislocation {
+                        symbol: "ETH/USDT".to_string(),
+                        cheap_exchange: ExchangeId::Binance,
+                        rich_exchange: ExchangeId::Bybit,
+                        spread_bps: dec!(38),
+                    },
+                    1_600,
+                ),
+                "funding" => node.sim_controller.inject(
+                    InjectedScenario::FundingSpike {
+                        symbol: "SOL/USDT".to_string(),
+                        exchange: ExchangeId::Okx,
+                        funding_rate_bps: dec!(6.8),
+                    },
+                    2_000,
+                ),
+                "triangular" => node.sim_controller.inject(
+                    InjectedScenario::TriangularDislocation {
+                        exchange: ExchangeId::Binance,
+                        cross_symbol: "ETH/BTC".to_string(),
+                        discount_bps: dec!(45),
+                    },
+                    1_600,
+                ),
+                "rollback" => node.arm_rollback_drill(),
+                "frozen_wallet_trap" => node.sim_controller.inject(
+                    InjectedScenario::SpatialDislocation {
+                        symbol: "ETH/USDT".to_string(),
+                        cheap_exchange: ExchangeId::Binance,
+                        rich_exchange: ExchangeId::Okx,
+                        spread_bps: dec!(220),
+                    },
+                    2_000,
+                ),
+                "wick_sniper" => node.sim_controller.inject(
+                    InjectedScenario::WickDislocation {
+                        symbol: "SOL/USDT".to_string(),
+                        target_exchange: ExchangeId::Bybit,
+                        wick_drop_bps: dec!(320),
+                    },
+                    2_200,
+                ),
+                _ => {}
+            }
+        }
+    }
+}

@@ -3,7 +3,12 @@ name = "cex-arbitrage-worker"
 version = "4.0.0"
 edition = "2021"
 license = "MIT"
-description = "ArbitrageOS Execution Plane — Autonomous headless multi-region CEX arbitrage worker node (0.1µs lock-free shards & split-brain fencing leases)."
+description = "ArbitrageOS High-Frequency Execution Plane — Full standalone multi-shard CEX arbitrage worker node (Direct WS feeds, 6 strategy engines, dual-leg OMS auto-rollback, O(1) inverted index & split-brain fencing leases)."
+repository = "https://github.com/dhlyf666666/cex-arbitrage-worker"
+
+[lib]
+name = "cex_arbitrage_worker"
+path = "src/lib.rs"
 
 [[bin]]
 name = "arb-worker"
@@ -11,15 +16,33 @@ path = "src/main.rs"
 
 [dependencies]
 arb-types = { git = "https://github.com/dhlyf666666/cex-arbitrage-system.git", branch = "main" }
-cex-arbitrage-system = { git = "https://github.com/dhlyf666666/cex-arbitrage-system.git", branch = "main" }
 anyhow = "1.0"
+async-trait = "0.1"
 axum = "0.7"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive"] }
+dashmap = "6.1"
 dotenvy = "0.15"
+futures-util = "0.3"
+hex = "0.4"
+hmac = "0.12"
+parking_lot = "0.12"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rust_decimal = { version = "1.36", features = ["serde", "serde-with-str", "maths"] }
+rust_decimal_macros = "1.36"
+serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "1.0"
 tokio = { version = "1.40", features = ["full"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2.5"
+uuid = { version = "1.10", features = ["v4", "serde"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

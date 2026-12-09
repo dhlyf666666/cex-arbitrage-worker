@@ -1,0 +1,53 @@
+use axum::extract::State;
+use axum::http::header;
+use axum::response::IntoResponse;
+use axum::routing::get;
+use axum::{Json, Router};
+use serde_json::json;
+
+use crate::node::WorkerExecutionNode;
+
+#[derive(Clone)]
+pub struct WorkerHttpState {
+    pub node_id: String,
+    pub region: String,
+    pub node: WorkerExecutionNode,
+}
+
+/// Pure headless probe router — ZERO UI, ZERO Admin routes, strictly `/worker/health` and `/metrics`.
+pub fn build_worker_probe_router(state: WorkerHttpState) -> Router {
+    Router::new()
+        .route("/worker/health", get(worker_health))
+        .route("/metrics", get(worker_metrics))
+        .with_state(state)
+}
+
+async fn worker_health(State(st): State<WorkerHttpState>) -> impl IntoResponse {
+    Json(json!({
+        "status": "ok",
+        "service": "arb-worker",
+        "repository": "cex-arbitrage-worker",
+        "version": env!("CARGO_PKG_VERSION"),
+        "node_id": st.node_id,
+        "region": st.region,
+        "lease_epoch": st.node.fencer.current_epoch(),
+        "fenced_or_paused": st.node.is_paused(),
+        "shards": st.node.cluster.shard_count(),
+        "active_ws_streams": st.node.active_ws_streams_count(),
+        "ticks_processed": st.node.processed_ticks_total(),
+        "opportunities_detected": st.node.opportunities_total(),
+        "trades_filled": st.node.fills_total(),
+        "realized_pnl_usd": st.node.cumulative_pnl_usd(),
+        "outbox_buffered": st.node.outbox.len(),
+    }))
+}
+
+async fn worker_metrics(State(st): State<WorkerHttpState>) -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        st.node.export_prometheus_metrics(&st.node_id, &st.region),
+    )
+}

@@ -1,0 +1,142 @@
+# Enterprise CEX Arbitrage Workstation Default Configuration
+
+execution_mode = "paper"        # "paper" or "live"
+feed_mode = "hybrid_auto"       # "hybrid_auto", "simulated", or "live"
+
+symbols = [
+    "BTC/USDT",
+    "ETH/USDT",
+    "SOL/USDT",
+    "ETH/BTC",
+    "SOL/BTC",
+    "SOL/ETH",
+]
+
+[server]
+host = "0.0.0.0"
+port = 8080
+ws_push_interval_ms = 250
+
+[exchanges.binance]
+enabled = true
+spot_ws_url = "wss://data-stream.binance.vision/ws"
+perp_ws_url = "wss://fstream.binance.com/ws"
+spot_rest_url = "https://api.binance.com"
+perp_rest_url = "https://fapi.binance.com"
+maker_fee_bps = "7.5"
+taker_fee_bps = "7.5"
+perp_taker_fee_bps = "4.0"
+
+[exchanges.okx]
+enabled = true
+spot_ws_url = "wss://ws.okx.com:8443/ws/v5/public"
+perp_ws_url = "wss://ws.okx.com:8443/ws/v5/public"
+spot_rest_url = "https://www.okx.com"
+perp_rest_url = "https://www.okx.com"
+maker_fee_bps = "8.0"
+taker_fee_bps = "10.0"
+perp_taker_fee_bps = "5.0"
+
+[exchanges.bybit]
+enabled = true
+spot_ws_url = "wss://stream.bybit.com/v5/public/spot"
+perp_ws_url = "wss://stream.bybit.com/v5/public/linear"
+spot_rest_url = "https://api.bybit.com"
+perp_rest_url = "https://api.bybit.com"
+maker_fee_bps = "10.0"
+taker_fee_bps = "10.0"
+perp_taker_fee_bps = "5.5"
+
+[strategies.spatial]
+enabled = true
+min_net_spread_bps = "4.5"
+target_notional_usd = "1500"
+slippage_buffer_bps = "1.0"
+min_depth_coverage_ratio = "1.5"
+inventory_skew_bias_bps = "1.8"
+symbols = ["BTC/USDT", "ETH/USDT", "SOL/USDT"]
+
+[strategies.funding]
+enabled = true
+min_funding_rate_bps = "2.5"
+min_annualized_yield_pct = "25.0"
+auto_exit_annualized_yield_pct = "5.0"
+max_adverse_basis_bps = "12.0"
+target_notional_usd = "2000"
+max_open_positions = 6
+symbols = ["BTC/USDT", "ETH/USDT", "SOL/USDT"]
+
+[strategies.triangular]
+enabled = true
+min_net_profit_bps = "3.5"
+target_notional_usd = "1200"
+
+[[strategies.triangular.cycles]]
+name = "USDT-BTC-ETH"
+quote_asset = "USDT"
+intermediate_a = "BTC"
+intermediate_b = "ETH"
+leg1_symbol = "BTC/USDT"
+leg2_symbol = "ETH/BTC"
+leg3_symbol = "ETH/USDT"
+
+[[strategies.triangular.cycles]]
+name = "USDT-BTC-SOL"
+quote_asset = "USDT"
+intermediate_a = "BTC"
+intermediate_b = "SOL"
+leg1_symbol = "BTC/USDT"
+leg2_symbol = "SOL/BTC"
+leg3_symbol = "SOL/USDT"
+
+[[strategies.triangular.cycles]]
+name = "USDT-ETH-SOL"
+quote_asset = "USDT"
+intermediate_a = "ETH"
+intermediate_b = "SOL"
+leg1_symbol = "ETH/USDT"
+leg2_symbol = "SOL/ETH"
+leg3_symbol = "SOL/USDT"
+
+[strategies.dislocation]
+enabled = true
+max_anchor_divergence_bps = "25.0"
+min_dislocation_bps = "160.0"
+max_dislocation_bps = "1200.0"
+target_notional_usd = "800"
+hedge_with_anchor_perp = true
+symbols = ["BTC/USDT", "ETH/USDT", "SOL/USDT", "ARB/USDT"]
+
+[cluster]
+worker_shards = 4
+wal_queue_capacity = 8192
+wal_batch_size = 64
+wal_flush_interval_ms = 40
+strategy_sla_budget_us = 8000
+rcu_books_cap = 48
+
+[risk]
+max_order_notional_usd = "5000"
+max_total_exposure_usd = "50000"
+max_daily_drawdown_usd = "500"
+max_inventory_skew_pct = "78.0"
+max_book_staleness_ms = 12000
+max_consecutive_failures = 3
+cooldown_ms_per_route = 1500
+simulated_leg_failure_rate = 0.0
+
+[alerts]
+enabled = true
+feishu_webhook_url = ""
+slack_webhook_url = ""
+telegram_bot_token = ""
+telegram_chat_id = ""
+notify_on_rollback = true
+notify_on_circuit_breaker = true
+notify_on_skew = true
+
+[paper]
+initial_usdt = "50000"
+initial_btc = "0.50"
+initial_eth = "8.0"
+initial_sol = "120.0"
