@@ -162,4 +162,96 @@ async fn test_headless_worker_probe_router_exposes_only_health_and_metrics() {
         .await
         .unwrap();
     assert_eq!(unmounted.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        unmounted
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+}
+
+#[test]
+fn test_control_plane_runtime_config_credential_and_venue_isolation_hot_sync() {
+    use cex_arbitrage_worker::agent::apply_control_plane_sync;
+    use cex_arbitrage_worker::config::{ExecutionMode, FeedMode};
+    use cex_arbitrage_worker::types::{
+        NodeRiskQuota, PlacementPolicy, StrategyAssignmentLease, WorkerCommandSyncResponse,
+        WorkerNodeStatus, WorkerRuntimeConfigSync,
+    };
+
+    let node = WorkerExecutionNode::from_system_config(SystemConfig::default());
+    let sync = WorkerCommandSyncResponse {
+        ok: true,
+        node_id: "worker-tokyo-01".to_string(),
+        status: WorkerNodeStatus::Online,
+        config_version: 9,
+        node_lease_epoch: 4,
+        lease_expires_at_ms: Utc::now().timestamp_millis() + 10_000,
+        drain_requested: false,
+        risk_quota: NodeRiskQuota {
+            max_order_notional_usd: dec!(12500),
+            allocated_exposure_quota_usd: dec!(40000),
+            allocated_drawdown_budget_usd: dec!(800),
+            global_trading_paused: false,
+            global_kill_switch: false,
+            global_kill_reason: None,
+        },
+        assigned_leases: vec![StrategyAssignmentLease {
+            instance_id: "inst-spatial-bn-byb".to_string(),
+            strategy_name: "Tokyo Spatial".to_string(),
+            archetype_key: "spatial_taker_taker".to_string(),
+            stage_key: "production_live".to_string(),
+            assigned_node_id: Some("worker-tokyo-01".to_string()),
+            pinned_node_id: None,
+            placement_policy: PlacementPolicy::LatencyAffinity,
+            primary_venue_affinity: ExchangeId::Binance,
+            lease_epoch: 4,
+            lease_expires_at_ms: Utc::now().timestamp_millis() + 10_000,
+            symbols: vec!["BTC/USDT".to_string(), "SOL/USDT".to_string()],
+            depth_tier_key: "l2_20".to_string(),
+            min_net_spread_bps: dec!(11.5),
+            order_notional_usd: dec!(9000),
+            enabled: true,
+        }],
+        pending_sim_scenarios: Vec::new(),
+        runtime_config: Some(WorkerRuntimeConfigSync {
+            execution_mode: "live".to_string(),
+            feed_mode: "live".to_string(),
+            spatial_min_net_spread_bps: dec!(14.2),
+            spatial_target_notional_usd: dec!(9500),
+            spatial_slippage_buffer_bps: dec!(2.5),
+            enable_maker_taker: true,
+            enable_perp_basis: true,
+            funding_min_rate_bps: dec!(3.5),
+            funding_min_apr_pct: dec!(18.0),
+            funding_target_notional_usd: dec!(5000),
+            triangular_min_net_profit_bps: dec!(4.0),
+            triangular_target_notional_usd: dec!(3000),
+            dislocation_min_bps: dec!(180.0),
+            dislocation_target_notional_usd: dec!(750),
+            binance_spot_taker_bps: dec!(7.5),
+            okx_spot_taker_bps: dec!(8.0),
+            bybit_spot_taker_bps: dec!(8.0),
+            isolated_venues: vec![ExchangeId::Okx],
+            binance_key: Some("bn_live_key_123456".to_string()),
+            binance_secret: Some("bn_live_sec_abcdef".to_string()),
+            ..Default::default()
+        }),
+    };
+
+    apply_control_plane_sync(&node, &sync);
+
+    let updated = node.config_mgr.get();
+    assert_eq!(updated.execution_mode, ExecutionMode::Live);
+    assert_eq!(updated.feed_mode, FeedMode::Live);
+    assert_eq!(updated.symbols, vec!["BTC/USDT", "SOL/USDT"]);
+    assert_eq!(updated.strategies.spatial.min_net_spread_bps, dec!(14.2));
+    assert_eq!(updated.risk.max_order_notional_usd, dec!(12500));
+    assert!(node
+        .risk_engine
+        .status_snapshot()
+        .isolated_venues
+        .contains(&ExchangeId::Okx));
+    assert!(node.credential_vault.masked_status().binance_configured);
 }

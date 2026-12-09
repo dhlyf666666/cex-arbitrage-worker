@@ -34,6 +34,7 @@ use crate::types::{ExecutionStatus, MarketEvent, NodeRole, StrategyKind};
 #[derive(Clone)]
 pub struct WorkerExecutionNode {
     pub config_mgr: ConfigManager,
+    pub credential_vault: CredentialVault,
     pub store: MarketStore,
     pub portfolio: AccountPortfolio,
     pub catalog: InstrumentCatalog,
@@ -60,6 +61,7 @@ pub struct WorkerExecutionNode {
 impl WorkerExecutionNode {
     pub fn new(config_mgr: ConfigManager) -> Self {
         let cfg = config_mgr.get();
+        let credential_vault = CredentialVault::from_env();
         let store = MarketStore::new();
         let enabled_ex = cfg.exchanges.enabled_exchanges();
         let portfolio = AccountPortfolio::new_paper(&cfg.paper, &enabled_ex);
@@ -71,7 +73,7 @@ impl WorkerExecutionNode {
             PaperExecutor::new_with_manager(store.clone(), config_mgr.clone(), portfolio.clone());
         let live_executor = LiveRestExecutor::new(
             config_mgr.clone(),
-            CredentialVault::from_env(),
+            credential_vault.clone(),
             store.clone(),
             portfolio.clone(),
         );
@@ -115,6 +117,7 @@ impl WorkerExecutionNode {
 
         Self {
             config_mgr,
+            credential_vault,
             store,
             portfolio,
             catalog,

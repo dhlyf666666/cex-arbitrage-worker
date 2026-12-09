@@ -87,7 +87,8 @@ cex-arbitrage-worker/
    - **第一级（跨节点）**：每 `1.5s` 从 `arb-admin-api (:8080)` 同步分配给本节点的 `StrategyAssignmentLease` 策略租约与切片后的 `NodeRiskQuota` 风控额度，仅订阅本节点所分配币对的 WebSocket 深度流。
    - **第二级（节点内）**：按基础资产名做 FNV-1a 一致性哈希（确保 `ETH/USDT` 与 `ETH/BTC` 落在同一分片协程无锁读取），配合 `O(1)` 倒排索引与最新行情折叠邮箱消除慢消费者积压。
 2. **防脑裂单调租约围栏（`LeaseFencer`）**：一旦网络分区导致 `10s` 租约 TTL 到期未续租，Worker 在本地立即自动触发 Safe-Hold 冻结新开仓，在控制面将策略漂移给其他节点前彻底杜绝双节点重复下单。
-3. **控制面重启零丢单缓冲（`ResilientOutbox`）**：成交回报与套利信号在本地环形缓冲区暂存，直至收到 `arb-admin-api` 确认 ACK 后才出队。
+3. **动态参数、交易所隔离与密钥热下发（`WorkerRuntimeConfigSync`）+ 自适应行情重订阅**：管理后台修改 `Paper / Live` 模式、6 大策略阈值、单所紧急熔断隔离或交易所子账户 API Key 后，`1.5s` 内自动同步至远程 Worker 节点生效；租约币对发生漂移时，行情监督协程自动退订旧流并精准重连新租约币对的原生 WebSocket 通道。
+4. **控制面重启零丢单缓冲（`ResilientOutbox`）**：成交回报与套利信号在本地环形缓冲区暂存，直至收到 `arb-admin-api` 确认 ACK 后才出队。
 
 ---
 
@@ -97,7 +98,7 @@ cex-arbitrage-worker/
 git clone https://github.com/dhlyf666666/cex-arbitrage-worker.git
 cd cex-arbitrage-worker
 
-# 运行严格静态检查与 5 项核心执行/围栏集成测试
+# 运行严格静态检查与 6 项核心执行/围栏/热同步集成测试
 cargo clippy --all-targets -- -D warnings
 cargo test
 

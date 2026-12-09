@@ -102,10 +102,18 @@ async fn main() -> Result<()> {
     })?;
 
     let node = WorkerExecutionNode::new(cfg_mgr.clone());
-    let cluster_secret = env::var("ARB_CLUSTER_SECRET")
+    let cluster_secret = match env::var("ARB_CLUSTER_SECRET")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "arb-cluster-hmac-v3-default".to_string());
+    {
+        Some(secret) => secret,
+        None => {
+            tracing::warn!(
+                "ARB_CLUSTER_SECRET is not set — falling back to local development cluster secret. Configure ARB_CLUSTER_SECRET in production!"
+            );
+            "arb-cluster-hmac-v3-default".to_string()
+        }
+    };
 
     let hostname = env::var("HOSTNAME").unwrap_or_else(|_| args.node_id.clone());
     let listen_addr = format!("127.0.0.1:{}", args.listen_port);

@@ -87,6 +87,7 @@ cex-arbitrage-worker/
   1. **Inter-Node**: Pulls `StrategyAssignmentLease` and sliced `NodeRiskQuota` from `arb-admin-api (:8080)` every `1.5s`, pruning outbound exchange WebSocket subscriptions strictly to leased symbols.
   2. **Intra-Node**: Routes base assets via FNV-1a consistent hashing (`ETH/USDT` and `ETH/BTC` co-locate on the same shard) through `O(1)` `InvertedSymbolIndex` and `ConflatingShardMailbox`.
 - **Autonomous Split-Brain Lease Fencing (`LeaseFencer`)**: Monotonically tracks `node_lease_epoch`; if `arb-admin-api` becomes unreachable past `lease_expires_at_ms` (`10s` TTL), the worker autonomously trips Safe-Hold and halts new order entries before the Control-Plane reassigns its lease elsewhere.
+- **Hot-Synced Runtime Config, Isolated Venues & Credentials (`WorkerRuntimeConfigSync`)**: Automatically applies `Paper <-> Live` mode switches, 6-strategy spread/notional parameters, per-venue isolation shields, and active exchange API keys pushed over the `X-Cluster-Node-Token` channel within `1.5s`, while its reactive WebSocket supervisor tears down and re-subscribes native Binance/OKX/Bybit streams whenever leased symbols change.
 - **Zero Data Loss Across Control-Plane Restarts (`ResilientOutbox`)**: Buffers fills and top arbitrage opportunities in a local bounded ring buffer until `arb-admin-api` acknowledges receipt.
 
 ---
@@ -97,7 +98,7 @@ cex-arbitrage-worker/
 git clone https://github.com/dhlyf666666/cex-arbitrage-worker.git
 cd cex-arbitrage-worker
 
-# Run strict clippy & 5 standalone execution/fencing integration tests
+# Run strict clippy & 6 standalone execution/fencing/hot-sync integration tests
 cargo clippy --all-targets -- -D warnings
 cargo test
 

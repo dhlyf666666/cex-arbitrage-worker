@@ -14,11 +14,29 @@ pub struct WorkerHttpState {
     pub node: WorkerExecutionNode,
 }
 
+async fn probe_security_headers_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    headers.insert(
+        "x-content-type-options",
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        "x-frame-options",
+        axum::http::HeaderValue::from_static("DENY"),
+    );
+    res
+}
+
 /// Pure headless probe router — ZERO UI, ZERO Admin routes, strictly `/worker/health` and `/metrics`.
 pub fn build_worker_probe_router(state: WorkerHttpState) -> Router {
     Router::new()
         .route("/worker/health", get(worker_health))
         .route("/metrics", get(worker_metrics))
+        .layer(axum::middleware::from_fn(probe_security_headers_middleware))
         .with_state(state)
 }
 

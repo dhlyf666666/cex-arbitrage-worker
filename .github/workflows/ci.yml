@@ -1,0 +1,27 @@
+name: ArbitrageOS High-Frequency Worker CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-worker-plane:
+    name: Format, Clippy (-D warnings) & Execution/Fencing Suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy strict lints
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run worker sharding, sandbox, rollback & fencing tests
+        run: cargo test

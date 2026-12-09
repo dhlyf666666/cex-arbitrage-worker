@@ -145,7 +145,7 @@ pub fn spawn_worker_control_agent(
                             }
                         }
 
-                        // 2. Heartbeat & Lease Renewal
+                        // 2. Heartbeat & Lease Renewal (includes live multi-core shard & sandbox telemetry)
                         let (cpu_usage_pct, memory_mb) = sample_os_process_metrics();
                         let hb_req = WorkerHeartbeatRequest {
                             node_id: cfg.node_id.clone(),
@@ -161,6 +161,7 @@ pub fn spawn_worker_control_agent(
                             current_exposure_usd: node.portfolio.total_perp_exposure_usd(&node.store).round_dp(2),
                             outbox_buffered: node.outbox.len(),
                             in_flight_legs: 0,
+                            shard_runtime: Some(node.cluster.snapshot()),
                         };
 
                         match client
@@ -198,13 +199,15 @@ pub fn spawn_worker_control_agent(
     })
 }
 
-fn apply_control_plane_sync(node: &WorkerExecutionNode, sync: &WorkerCommandSyncResponse) {
+pub fn apply_control_plane_sync(node: &WorkerExecutionNode, sync: &WorkerCommandSyncResponse) {
     let mut leased_symbols: HashSet<String> = HashSet::new();
     let mut has_spatial = false;
     let mut has_funding = false;
     let mut has_tri = false;
     let mut has_dislocation = false;
     let mut strategy_bindings: Vec<(String, Vec<String>)> = Vec::new();
+    let mut leased_spatial_spread_override: Option<rust_decimal::Decimal> = None;
+    let mut leased_spatial_notional_override: Option<rust_decimal::Decimal> = None;
 
     for lease in &sync.assigned_leases {
         if !lease.enabled || sync.drain_requested {
@@ -217,6 +220,16 @@ fn apply_control_plane_sync(node: &WorkerExecutionNode, sync: &WorkerCommandSync
         match lease.archetype_key.as_str() {
             "spatial_taker_taker" | "spatial_maker_taker" | "vip_volume_rebalance_assist" => {
                 has_spatial = true;
+                if lease.min_net_spread_bps > rust_decimal::Decimal::ZERO {
+                    leased_spatial_spread_override = Some(
+                        leased_spatial_spread_override
+                            .map(|prev| prev.min(lease.min_net_spread_bps))
+                            .unwrap_or(lease.min_net_spread_bps),
+                    );
+                }
+                if lease.order_notional_usd > rust_decimal::Decimal::ZERO {
+                    leased_spatial_notional_override = Some(lease.order_notional_usd);
+                }
             }
             "derivatives_funding_lifecycle" => {
                 has_funding = true;
@@ -234,6 +247,7 @@ fn apply_control_plane_sync(node: &WorkerExecutionNode, sync: &WorkerCommandSync
     }
 
     let quota = sync.risk_quota.clone();
+    let rt_opt = sync.runtime_config.clone();
     let mut active_syms_vec: Vec<String> = leased_symbols.into_iter().collect();
     active_syms_vec.sort();
     if has_tri && !active_syms_vec.contains(&"ETH/BTC".to_string()) {
@@ -256,11 +270,70 @@ fn apply_control_plane_sync(node: &WorkerExecutionNode, sync: &WorkerCommandSync
         cfg.strategies.triangular.enabled = has_tri;
         cfg.strategies.dislocation.enabled = has_dislocation;
 
+        if let Some(ref rt) = rt_opt {
+            cfg.execution_mode = if rt.execution_mode.eq_ignore_ascii_case("live") {
+                crate::config::ExecutionMode::Live
+            } else {
+                crate::config::ExecutionMode::Paper
+            };
+            cfg.feed_mode = match rt.feed_mode.to_lowercase().as_str() {
+                "simulated" | "sim" => crate::config::FeedMode::Simulated,
+                "live" => crate::config::FeedMode::Live,
+                _ => crate::config::FeedMode::HybridAuto,
+            };
+            cfg.strategies.spatial.min_net_spread_bps = rt.spatial_min_net_spread_bps;
+            cfg.strategies.spatial.target_notional_usd = rt.spatial_target_notional_usd;
+            cfg.strategies.spatial.slippage_buffer_bps = rt.spatial_slippage_buffer_bps;
+            cfg.strategies.funding.min_funding_rate_bps = rt.funding_min_rate_bps;
+            cfg.strategies.funding.min_annualized_yield_pct = rt.funding_min_apr_pct;
+            cfg.strategies.funding.target_notional_usd = rt.funding_target_notional_usd;
+            cfg.strategies.triangular.min_net_profit_bps = rt.triangular_min_net_profit_bps;
+            cfg.strategies.triangular.target_notional_usd = rt.triangular_target_notional_usd;
+            cfg.strategies.dislocation.min_dislocation_bps = rt.dislocation_min_bps;
+            cfg.strategies.dislocation.target_notional_usd = rt.dislocation_target_notional_usd;
+            cfg.exchanges.binance.taker_fee_bps = rt.binance_spot_taker_bps;
+            cfg.exchanges.okx.taker_fee_bps = rt.okx_spot_taker_bps;
+            cfg.exchanges.bybit.taker_fee_bps = rt.bybit_spot_taker_bps;
+        } else {
+            if let Some(sp) = leased_spatial_spread_override {
+                cfg.strategies.spatial.min_net_spread_bps = sp;
+            }
+            if let Some(nt) = leased_spatial_notional_override {
+                cfg.strategies.spatial.target_notional_usd = nt;
+            }
+        }
+
         cfg.risk.max_order_notional_usd = quota.max_order_notional_usd;
         cfg.risk.max_total_exposure_usd = quota.allocated_exposure_quota_usd;
         cfg.risk.max_daily_drawdown_usd = quota.allocated_drawdown_budget_usd;
         Ok(())
     });
+
+    if let Some(rt) = rt_opt {
+        for ex in [ExchangeId::Binance, ExchangeId::Okx, ExchangeId::Bybit] {
+            node.risk_engine
+                .set_venue_isolated(ex, rt.isolated_venues.contains(&ex));
+        }
+        if rt.binance_key.is_some()
+            || rt.binance_secret.is_some()
+            || rt.okx_key.is_some()
+            || rt.okx_secret.is_some()
+            || rt.bybit_key.is_some()
+            || rt.bybit_secret.is_some()
+        {
+            node.credential_vault
+                .update(crate::execution::live::UpdateCredentialsPayload {
+                    binance_key: rt.binance_key,
+                    binance_secret: rt.binance_secret,
+                    okx_key: rt.okx_key,
+                    okx_secret: rt.okx_secret,
+                    okx_passphrase: rt.okx_passphrase,
+                    bybit_key: rt.bybit_key,
+                    bybit_secret: rt.bybit_secret,
+                    clear_exchange: None,
+                });
+        }
+    }
 
     node.rebuild_shard_index(&active_syms_vec, &strategy_bindings);
 
