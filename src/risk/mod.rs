@@ -360,13 +360,15 @@ impl RiskEngine {
             }
             if let Some(ref cat) = self.catalog {
                 for leg in &opp.legs {
-                    if !cat.is_wallet_healthy(leg.exchange, &leg.symbol) {
+                    if let Some(diag) =
+                        cat.leg_wallet_diagnosis(leg.exchange, &leg.symbol, leg.instrument)
+                    {
                         return Err(RiskRejectionReason::SuspiciousSpreadTrap {
                             symbol: leg.symbol.clone(),
                             spread_bps: opp.gross_edge_bps,
                             reason: format!(
-                                "Deposit/Withdraw suspended on {} for {}",
-                                leg.exchange, leg.symbol
+                                "Wallet transfer suspended on {} for {} ({})",
+                                leg.exchange, leg.symbol, diag
                             ),
                         });
                     }
@@ -391,18 +393,18 @@ impl RiskEngine {
                     ),
                 });
             }
-            // 2) Mandatory Open-Wallet Check: NEVER snipe Spot on a venue whose deposits/withdrawals are frozen!
+            // 2) Mandatory Open-Wallet Check: NEVER snipe on a venue whose base/quote coin deposits/withdrawals are frozen!
             if let Some(ref cat) = self.catalog {
                 for leg in &opp.legs {
-                    if leg.instrument == InstrumentType::Spot
-                        && !cat.is_wallet_healthy(leg.exchange, &leg.symbol)
+                    if let Some(diag) =
+                        cat.leg_wallet_diagnosis(leg.exchange, &leg.symbol, leg.instrument)
                     {
                         return Err(RiskRejectionReason::SuspiciousSpreadTrap {
                             symbol: leg.symbol.clone(),
                             spread_bps: opp.gross_edge_bps,
                             reason: format!(
-                                "Dislocation Sniper blocked: Deposit/Withdraw suspended on {} for {} (frozen-wallet trap)",
-                                leg.exchange, leg.symbol
+                                "Dislocation Sniper blocked: Wallet transfer suspended on {} for {} ({})",
+                                leg.exchange, leg.symbol, diag
                             ),
                         });
                     }

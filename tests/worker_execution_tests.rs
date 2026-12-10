@@ -237,6 +237,13 @@ fn test_control_plane_runtime_config_credential_and_venue_isolation_hot_sync() {
             bybit_spot_taker_bps: dec!(8.0),
             astralx_spot_taker_bps: dec!(9.5),
             isolated_venues: vec![ExchangeId::Okx, ExchangeId::Astralx],
+            wallet_overrides: vec![cex_arbitrage_worker::types::AssetWalletStatus {
+                exchange: ExchangeId::Binance,
+                asset: "USDT".to_string(),
+                deposit_enabled: true,
+                withdraw_enabled: false,
+                open_chains: vec![],
+            }],
             binance_key: Some("bn_live_key_123456".to_string()),
             binance_secret: Some("bn_live_sec_abcdef".to_string()),
             astralx_key: Some("ast_live_key_789012".to_string()),
@@ -257,6 +264,12 @@ fn test_control_plane_runtime_config_credential_and_venue_isolation_hot_sync() {
     let iso = node.risk_engine.status_snapshot().isolated_venues;
     assert!(iso.contains(&ExchangeId::Okx));
     assert!(iso.contains(&ExchangeId::Astralx));
+    assert!(!node
+        .catalog
+        .is_wallet_healthy(ExchangeId::Binance, "BTC/USDT"));
+    assert!(node
+        .catalog
+        .is_wallet_healthy(ExchangeId::Binance, "ETH/BTC"));
     let masked = node.credential_vault.masked_status();
     assert!(masked.binance_configured);
     assert!(masked.astralx_configured);

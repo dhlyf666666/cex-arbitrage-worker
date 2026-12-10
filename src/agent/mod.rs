@@ -314,6 +314,7 @@ pub fn apply_control_plane_sync(node: &WorkerExecutionNode, sync: &WorkerCommand
     });
 
     if let Some(rt) = rt_opt {
+        node.catalog.apply_wallet_overrides(&rt.wallet_overrides);
         for ex in ExchangeId::ALL {
             node.risk_engine
                 .set_venue_isolated(ex, rt.isolated_venues.contains(&ex));

@@ -11,7 +11,7 @@ use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::types::{split_symbol, ExchangeId, InstrumentType};
+use crate::types::{split_symbol, AssetWalletStatus, ExchangeId, InstrumentType};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstrumentSpec {
@@ -28,8 +28,16 @@ pub struct InstrumentSpec {
     pub contract_multiplier: Decimal,
     /// Dynamic funding settlement cycle (1h, 4h, or 8h)
     pub funding_interval_hours: u32,
+    /// Base-asset deposit status on `exchange` (e.g. `BTC` on `BTC/USDT`)
     pub deposit_enabled: bool,
+    /// Base-asset withdrawal status on `exchange` (e.g. `BTC` on `BTC/USDT`)
     pub withdraw_enabled: bool,
+    /// Quote-asset deposit status on `exchange` (e.g. `USDT` on `BTC/USDT`, or `BTC` on `ETH/BTC`)
+    #[serde(default = "default_chain_open")]
+    pub quote_deposit_enabled: bool,
+    /// Quote-asset withdrawal status on `exchange` (e.g. `USDT` on `BTC/USDT`, or `BTC` on `ETH/BTC`)
+    #[serde(default = "default_chain_open")]
+    pub quote_withdraw_enabled: bool,
 }
 
 impl InstrumentSpec {
@@ -223,10 +231,28 @@ pub fn quantize_dual_leg(
 }
 
 type SpecKey = (ExchangeId, String, InstrumentType);
+type WalletKey = (ExchangeId, String);
+
+fn asset_priority_rank(asset: &str) -> u8 {
+    match asset {
+        "USDT" => 0,
+        "BTC" => 1,
+        "ETH" => 2,
+        "SOL" => 3,
+        "BNB" => 4,
+        "ARB" => 5,
+        "XRP" => 6,
+        "DOGE" => 7,
+        "USDC" => 8,
+        "FDUSD" => 9,
+        _ => 50,
+    }
+}
 
 #[derive(Clone)]
 pub struct InstrumentCatalog {
     specs: Arc<RwLock<HashMap<SpecKey, InstrumentSpec>>>,
+    wallets: Arc<RwLock<HashMap<WalletKey, (bool, bool)>>>,
     chains: Arc<RwLock<Vec<ChainNetworkRoute>>>,
     http: Client,
 }
@@ -245,6 +271,7 @@ impl InstrumentCatalog {
             .expect("http client");
         let cat = Self {
             specs: Arc::new(RwLock::new(HashMap::new())),
+            wallets: Arc::new(RwLock::new(HashMap::new())),
             chains: Arc::new(RwLock::new(Vec::new())),
             http,
         };
@@ -270,9 +297,17 @@ impl InstrumentCatalog {
         ];
 
         let mut map = self.specs.write();
+        let mut wallet_map = self.wallets.write();
         for (sym, tick, step, okx_ct, min_not) in pairs {
             let (base, quote) = split_symbol(sym).unwrap_or(("BTC", "USDT"));
             for ex in ExchangeId::ALL {
+                wallet_map
+                    .entry((ex, base.to_string()))
+                    .or_insert((true, true));
+                wallet_map
+                    .entry((ex, quote.to_string()))
+                    .or_insert((true, true));
+
                 // Spot spec
                 map.insert(
                     (ex, sym.to_string(), InstrumentType::Spot),
@@ -290,6 +325,8 @@ impl InstrumentCatalog {
                         funding_interval_hours: 8,
                         deposit_enabled: true,
                         withdraw_enabled: true,
+                        quote_deposit_enabled: true,
+                        quote_withdraw_enabled: true,
                     },
                 );
 
@@ -334,11 +371,15 @@ impl InstrumentCatalog {
                             funding_interval_hours: f_hours,
                             deposit_enabled: true,
                             withdraw_enabled: true,
+                            quote_deposit_enabled: true,
+                            quote_withdraw_enabled: true,
                         },
                     );
                 }
             }
         }
+        drop(wallet_map);
+        drop(map);
 
         // Seed multi-chain transfer routing table
         *self.chains.write() = vec![
@@ -429,13 +470,32 @@ impl InstrumentCatalog {
             .cloned()
     }
 
-    pub fn upsert_spec(&self, spec: InstrumentSpec) {
-        self.specs.write().insert(
-            (spec.exchange, spec.symbol.to_uppercase(), spec.instrument),
-            spec,
-        );
+    pub fn upsert_spec(&self, mut spec: InstrumentSpec) {
+        spec.symbol = spec.symbol.trim().to_uppercase();
+        spec.base_asset = spec.base_asset.trim().to_uppercase();
+        spec.quote_asset = spec.quote_asset.trim().to_uppercase();
+        let (b_dep, b_wd) = {
+            let mut w = self.wallets.write();
+            let base_flags = *w
+                .entry((spec.exchange, spec.base_asset.clone()))
+                .or_insert((true, true));
+            let quote_flags = *w
+                .entry((spec.exchange, spec.quote_asset.clone()))
+                .or_insert((true, true));
+            spec.quote_deposit_enabled = quote_flags.0;
+            spec.quote_withdraw_enabled = quote_flags.1;
+            base_flags
+        };
+        spec.deposit_enabled = b_dep;
+        spec.withdraw_enabled = b_wd;
+        self.specs
+            .write()
+            .insert((spec.exchange, spec.symbol.clone(), spec.instrument), spec);
     }
 
+    /// Updates the single-coin (`asset`, e.g. `BTC` or `USDT`) deposit & withdrawal health on `exchange`,
+    /// and synchronizes every trading pair where `asset` serves as `base_asset` OR `quote_asset`.
+    /// Passing a trading pair like `"BTC/USDT"` resolves to its `base_asset` (`"BTC"`) for backward compatibility.
     pub fn set_wallet_transfer_status(
         &self,
         exchange: ExchangeId,
@@ -443,20 +503,184 @@ impl InstrumentCatalog {
         deposit_enabled: bool,
         withdraw_enabled: bool,
     ) {
-        let target = symbol_or_asset.trim().to_uppercase();
+        let raw = symbol_or_asset.trim().to_uppercase();
+        let asset = split_symbol(&raw)
+            .map(|(base, _)| base.to_string())
+            .unwrap_or(raw);
+        if asset.is_empty() {
+            return;
+        }
+        self.wallets.write().insert(
+            (exchange, asset.clone()),
+            (deposit_enabled, withdraw_enabled),
+        );
         let mut guard = self.specs.write();
-        for ((ex, sym, _), spec) in guard.iter_mut() {
-            if *ex == exchange && (sym == &target || spec.base_asset == target) {
-                spec.deposit_enabled = deposit_enabled;
-                spec.withdraw_enabled = withdraw_enabled;
+        for ((ex, _, _), spec) in guard.iter_mut() {
+            if *ex == exchange {
+                if spec.base_asset == asset {
+                    spec.deposit_enabled = deposit_enabled;
+                    spec.withdraw_enabled = withdraw_enabled;
+                }
+                if spec.quote_asset == asset {
+                    spec.quote_deposit_enabled = deposit_enabled;
+                    spec.quote_withdraw_enabled = withdraw_enabled;
+                }
+            }
+        }
+    }
+
+    /// Replaces all per-coin wallet deposit/withdrawal overrides (used by `arb-worker` heartbeat sync).
+    pub fn apply_wallet_overrides(&self, overrides: &[AssetWalletStatus]) {
+        {
+            let mut w = self.wallets.write();
+            for val in w.values_mut() {
+                *val = (true, true);
+            }
+        }
+        {
+            let mut guard = self.specs.write();
+            for spec in guard.values_mut() {
+                spec.deposit_enabled = true;
+                spec.withdraw_enabled = true;
+                spec.quote_deposit_enabled = true;
+                spec.quote_withdraw_enabled = true;
+            }
+        }
+        for ov in overrides {
+            self.set_wallet_transfer_status(
+                ov.exchange,
+                &ov.asset,
+                ov.deposit_enabled,
+                ov.withdraw_enabled,
+            );
+        }
+    }
+
+    pub fn asset_wallet_flags(&self, exchange: ExchangeId, asset: &str) -> (bool, bool) {
+        let key = (exchange, asset.trim().to_uppercase());
+        self.wallets
+            .read()
+            .get(&key)
+            .copied()
+            .unwrap_or((true, true))
+    }
+
+    pub fn is_asset_deposit_enabled(&self, exchange: ExchangeId, asset: &str) -> bool {
+        self.asset_wallet_flags(exchange, asset).0
+    }
+
+    pub fn is_asset_withdraw_enabled(&self, exchange: ExchangeId, asset: &str) -> bool {
+        self.asset_wallet_flags(exchange, asset).1
+    }
+
+    pub fn is_asset_wallet_healthy(&self, exchange: ExchangeId, asset: &str) -> bool {
+        let (dep, wd) = self.asset_wallet_flags(exchange, asset);
+        dep && wd
+    }
+
+    pub fn asset_wallet_diagnosis(&self, exchange: ExchangeId, asset: &str) -> Option<String> {
+        let asset_up = asset.trim().to_uppercase();
+        let (dep, wd) = self.asset_wallet_flags(exchange, &asset_up);
+        match (dep, wd) {
+            (true, true) => None,
+            (false, false) => Some(format!("{} deposit & withdrawal suspended", asset_up)),
+            (false, true) => Some(format!("{} deposit suspended", asset_up)),
+            (true, false) => Some(format!("{} withdrawal suspended", asset_up)),
+        }
+    }
+
+    /// Checks BOTH `base_asset` and `quote_asset` wallets for a Spot trading pair (e.g. `BTC` AND `USDT` on `BTC/USDT`).
+    pub fn pair_wallet_diagnosis(&self, exchange: ExchangeId, symbol: &str) -> Option<String> {
+        let sym_up = symbol.trim().to_uppercase();
+        let (base, quote) = if let Some((b, q)) = split_symbol(&sym_up) {
+            (b.to_string(), q.to_string())
+        } else if let Some(spec) = self.get(exchange, &sym_up, InstrumentType::Spot) {
+            (spec.base_asset, spec.quote_asset)
+        } else {
+            return self.asset_wallet_diagnosis(exchange, &sym_up);
+        };
+
+        let mut issues = Vec::new();
+        if let Some(b_diag) = self.asset_wallet_diagnosis(exchange, &base) {
+            issues.push(b_diag);
+        }
+        if quote != base {
+            if let Some(q_diag) = self.asset_wallet_diagnosis(exchange, &quote) {
+                issues.push(q_diag);
+            }
+        }
+        if issues.is_empty() {
+            None
+        } else {
+            Some(issues.join("; "))
+        }
+    }
+
+    /// Instrument-aware wallet validation:
+    /// - `Spot` leg requires BOTH `base_asset` AND `quote_asset` wallets open on `exchange`.
+    /// - `Perp` leg is margin-settled in `quote_asset` (e.g. `USDT`) with no base-coin chain transfer,
+    ///   so it validates only the `quote_asset` margin wallet on `exchange`.
+    pub fn leg_wallet_diagnosis(
+        &self,
+        exchange: ExchangeId,
+        symbol: &str,
+        instrument: InstrumentType,
+    ) -> Option<String> {
+        match instrument {
+            InstrumentType::Spot => self.pair_wallet_diagnosis(exchange, symbol),
+            InstrumentType::Perp => {
+                let sym_up = symbol.trim().to_uppercase();
+                let quote = split_symbol(&sym_up)
+                    .map(|(_, q)| q.to_string())
+                    .or_else(|| {
+                        self.get(exchange, &sym_up, InstrumentType::Perp)
+                            .map(|s| s.quote_asset)
+                    })
+                    .unwrap_or_else(|| "USDT".to_string());
+                self.asset_wallet_diagnosis(exchange, &quote)
             }
         }
     }
 
     pub fn is_wallet_healthy(&self, exchange: ExchangeId, symbol: &str) -> bool {
-        self.get(exchange, symbol, InstrumentType::Spot)
-            .map(|s| s.deposit_enabled && s.withdraw_enabled)
-            .unwrap_or(true)
+        self.pair_wallet_diagnosis(exchange, symbol).is_none()
+    }
+
+    pub fn list_asset_wallets(&self) -> Vec<AssetWalletStatus> {
+        let chains = self.chains.read();
+        let mut list: Vec<AssetWalletStatus> = self
+            .wallets
+            .read()
+            .iter()
+            .map(|((ex, asset), (dep, wd))| {
+                let open_chains = chains
+                    .iter()
+                    .filter(|c| c.asset.eq_ignore_ascii_case(asset) && c.is_open_on(*ex))
+                    .map(|c| c.chain.clone())
+                    .collect();
+                AssetWalletStatus {
+                    exchange: *ex,
+                    asset: asset.clone(),
+                    deposit_enabled: *dep,
+                    withdraw_enabled: *wd,
+                    open_chains,
+                }
+            })
+            .collect();
+        list.sort_by(|a, b| {
+            asset_priority_rank(&a.asset)
+                .cmp(&asset_priority_rank(&b.asset))
+                .then_with(|| a.asset.cmp(&b.asset))
+                .then_with(|| a.exchange.cmp(&b.exchange))
+        });
+        list
+    }
+
+    pub fn list_non_default_wallets(&self) -> Vec<AssetWalletStatus> {
+        self.list_asset_wallets()
+            .into_iter()
+            .filter(|w| !w.deposit_enabled || !w.withdraw_enabled)
+            .collect()
     }
 
     pub fn list_specs(&self) -> Vec<InstrumentSpec> {
@@ -474,13 +698,19 @@ impl InstrumentCatalog {
         self.chains.read().clone()
     }
 
-    /// Selects the lowest-fee blockchain currently open for both withdrawal on `from_ex` and deposit on `to_ex`.
+    /// Selects the lowest-fee blockchain currently open for both withdrawal on `from_ex` and deposit on `to_ex`,
+    /// enforcing per-coin `withdraw_enabled` on `from_ex` and `deposit_enabled` on `to_ex`.
     pub fn recommend_optimal_chain(
         &self,
         asset: &str,
         from_ex: ExchangeId,
         to_ex: ExchangeId,
     ) -> Option<ChainNetworkRoute> {
+        if !self.is_asset_withdraw_enabled(from_ex, asset)
+            || !self.is_asset_deposit_enabled(to_ex, asset)
+        {
+            return None;
+        }
         let guard = self.chains.read();
         guard
             .iter()
