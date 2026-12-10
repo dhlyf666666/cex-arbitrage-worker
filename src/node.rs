@@ -26,7 +26,7 @@ use crate::positions::PositionManager;
 use crate::risk::RiskEngine;
 use crate::runtime::ClusterRuntime;
 use crate::strategy::StrategyEngine;
-use crate::types::{ExecutionStatus, MarketEvent, NodeRole, StrategyKind};
+use crate::types::{ExecutionStatus, MarketEvent, NodeRole, StrategyAssignmentLease, StrategyKind};
 
 /// High-Frequency Multi-Shard Execution Node (`arb-worker`).
 /// Runs direct exchange WebSocket feeds -> O(1) InvertedSymbolIndex -> ConflatingShardMailboxes
@@ -48,6 +48,7 @@ pub struct WorkerExecutionNode {
     pub cluster: ClusterRuntime,
     pub fencer: LeaseFencer,
     pub outbox: ResilientOutbox,
+    leased_instances: Arc<RwLock<Option<Vec<StrategyAssignmentLease>>>>,
     paused: Arc<AtomicBool>,
     active_ws_streams: Arc<AtomicUsize>,
     ticks_processed: Arc<AtomicU64>,
@@ -131,6 +132,7 @@ impl WorkerExecutionNode {
             cluster,
             fencer: LeaseFencer::new(),
             outbox: ResilientOutbox::new(512),
+            leased_instances: Arc::new(RwLock::new(None)),
             paused: Arc::new(AtomicBool::new(false)),
             active_ws_streams: Arc::new(AtomicUsize::new(active_streams_init)),
             ticks_processed: Arc::new(AtomicU64::new(0)),
@@ -144,6 +146,10 @@ impl WorkerExecutionNode {
 
     pub fn from_system_config(cfg: SystemConfig) -> Self {
         Self::new(ConfigManager::new_in_memory(cfg))
+    }
+
+    pub fn set_leased_instances(&self, leases: Vec<StrategyAssignmentLease>) {
+        *self.leased_instances.write() = Some(leases);
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -219,7 +225,7 @@ impl WorkerExecutionNode {
         }
         let now_ms = Utc::now().timestamp_millis();
         let cfg = self.config_mgr.get();
-        let (opps, _panics) = self.strategy_engine.scan_dirty_batch_sandboxed(
+        let (mut opps, _panics) = self.strategy_engine.scan_dirty_batch_sandboxed(
             dirty_symbols,
             &self.cluster,
             &cfg.strategies.triangular.cycles,
@@ -227,6 +233,11 @@ impl WorkerExecutionNode {
             Some(&self.portfolio),
             now_ms,
         );
+
+        let active_leases_opt = self.leased_instances.read().clone();
+        if let Some(ref leases) = active_leases_opt {
+            opps.retain(|o| leases.iter().any(|l| l.matches_opportunity(o)));
+        }
 
         if opps.is_empty() {
             return;
@@ -242,7 +253,38 @@ impl WorkerExecutionNode {
             return;
         }
 
-        for opp in opps.into_iter().take(2) {
+        for mut opp in opps.into_iter().take(2) {
+            if let Some(ref leases) = active_leases_opt {
+                let live_lease = leases.iter().find(|l| {
+                    l.matches_opportunity(&opp)
+                        && matches!(l.stage_key.as_str(), "canary_live" | "production_live")
+                });
+                let Some(lease) = live_lease else {
+                    // ShadowPaper / Backtest lease: signal recorded in telemetry outbox, 0 orders placed
+                    continue;
+                };
+                let cap_250 = Decimal::new(250, 0);
+                let target_usd = if lease.stage_key == "canary_live" {
+                    if lease.order_notional_usd > Decimal::ZERO {
+                        lease.order_notional_usd.min(cap_250)
+                    } else {
+                        cap_250
+                    }
+                } else if lease.order_notional_usd > Decimal::ZERO {
+                    lease.order_notional_usd
+                } else {
+                    opp.notional_usd
+                };
+                if target_usd > Decimal::ZERO && opp.notional_usd > Decimal::ZERO {
+                    let scale = target_usd / opp.notional_usd;
+                    opp.notional_usd = target_usd.round_dp(2);
+                    opp.expected_profit_usd = (opp.expected_profit_usd * scale).round_dp(4);
+                    for leg in &mut opp.legs {
+                        leg.quantity = (leg.quantity * scale).round_dp(6);
+                    }
+                }
+            }
+
             if opp.strategy == StrategyKind::FundingRate {
                 if let Some(leg0) = opp.legs.first() {
                     if self

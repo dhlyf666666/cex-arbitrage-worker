@@ -209,6 +209,8 @@ fn test_control_plane_runtime_config_credential_and_venue_isolation_hot_sync() {
             lease_epoch: 4,
             lease_expires_at_ms: Utc::now().timestamp_millis() + 10_000,
             symbols: vec!["BTC/USDT".to_string(), "SOL/USDT".to_string()],
+            account_ids: vec!["bn-main".to_string(), "bybit-uta-01".to_string()],
+            allowed_exchanges: vec![ExchangeId::Binance, ExchangeId::Bybit],
             depth_tier_key: "l2_20".to_string(),
             min_net_spread_bps: dec!(11.5),
             order_notional_usd: dec!(9000),
@@ -295,4 +297,95 @@ fn test_astralx_v10_worker_signing_and_ws_parsing() {
         }
         other => panic!("Expected OrderBook frame, got {:?}", other),
     }
+}
+
+#[tokio::test]
+async fn test_exchange_scoped_strategy_lease_isolation_on_same_symbol() {
+    use cex_arbitrage_worker::agent::apply_control_plane_sync;
+    use cex_arbitrage_worker::types::{
+        FeedSource, FundingRateTick, NodeRiskQuota, PlacementPolicy, StrategyAssignmentLease,
+        WorkerCommandSyncResponse, WorkerNodeStatus,
+    };
+
+    let node = WorkerExecutionNode::from_system_config(SystemConfig::default());
+    let now = Utc::now().timestamp_millis();
+
+    // Lease ONLY OKX BTC/USDT FundingRate (`allowed_exchanges = [Okx]`) onto this worker node
+    let sync = WorkerCommandSyncResponse {
+        ok: true,
+        node_id: "worker-hk-02".to_string(),
+        status: WorkerNodeStatus::Online,
+        config_version: 10,
+        node_lease_epoch: 1,
+        lease_expires_at_ms: now + 30_000,
+        drain_requested: false,
+        risk_quota: NodeRiskQuota::default(),
+        assigned_leases: vec![StrategyAssignmentLease {
+            instance_id: "inst-okx-btc-funding".to_string(),
+            strategy_name: "OKX BTC Funding".to_string(),
+            archetype_key: "derivatives_funding_lifecycle".to_string(),
+            stage_key: "production_live".to_string(),
+            assigned_node_id: Some("worker-hk-02".to_string()),
+            pinned_node_id: None,
+            placement_policy: PlacementPolicy::LatencyAffinity,
+            primary_venue_affinity: ExchangeId::Okx,
+            lease_epoch: 1,
+            lease_expires_at_ms: now + 30_000,
+            symbols: vec!["BTC/USDT".to_string()],
+            account_ids: vec!["okx-uta-01".to_string()],
+            allowed_exchanges: vec![ExchangeId::Okx],
+            depth_tier_key: "l2_top5".to_string(),
+            min_net_spread_bps: dec!(2.0),
+            order_notional_usd: dec!(1000),
+            enabled: true,
+        }],
+        pending_sim_scenarios: vec![],
+        runtime_config: None,
+    };
+    apply_control_plane_sync(&node, &sync);
+
+    // Seed lucrative FundingRate on Binance BTC/USDT (12 bps) AND OKX BTC/USDT (8 bps)
+    for (ex, rate) in [
+        (ExchangeId::Binance, dec!(0.0012)),
+        (ExchangeId::Okx, dec!(0.0008)),
+    ] {
+        node.store.update_book(make_book(
+            ex,
+            "BTC/USDT",
+            InstrumentType::Spot,
+            vec![(dec!(94990), dec!(5))],
+            vec![(dec!(95000), dec!(5))],
+            now,
+        ));
+        node.store.update_book(make_book(
+            ex,
+            "BTC/USDT",
+            InstrumentType::Perp,
+            vec![(dec!(95160), dec!(5))],
+            vec![(dec!(95180), dec!(5))],
+            now,
+        ));
+        node.store.update_funding(FundingRateTick {
+            exchange: ex,
+            symbol: "BTC/USDT".to_string(),
+            funding_rate: rate,
+            mark_price: dec!(95160),
+            index_price: dec!(95000),
+            next_funding_time_ms: now + 3_600_000,
+            timestamp_ms: now,
+            source: FeedSource::Simulated,
+        });
+    }
+
+    node.evaluate_dirty_batch(&["BTC/USDT".to_string()]).await;
+    assert_eq!(node.fills_total(), 1);
+    assert!(node
+        .position_mgr
+        .has_open_position(ExchangeId::Okx, "BTC/USDT"));
+    assert!(
+        !node
+            .position_mgr
+            .has_open_position(ExchangeId::Binance, "BTC/USDT"),
+        "Worker leased exclusively for OKX BTC/USDT must never execute Binance BTC/USDT"
+    );
 }

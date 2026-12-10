@@ -200,6 +200,7 @@ pub fn spawn_worker_control_agent(
 }
 
 pub fn apply_control_plane_sync(node: &WorkerExecutionNode, sync: &WorkerCommandSyncResponse) {
+    node.set_leased_instances(sync.assigned_leases.clone());
     let mut leased_symbols: HashSet<String> = HashSet::new();
     let mut has_spatial = false;
     let mut has_funding = false;
