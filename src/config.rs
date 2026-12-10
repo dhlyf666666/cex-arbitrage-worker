@@ -74,11 +74,26 @@ pub struct ServerConfig {
     pub ws_push_interval_ms: u64,
 }
 
+fn default_astralx_endpoint() -> ExchangeEndpointConfig {
+    ExchangeEndpointConfig {
+        enabled: true,
+        spot_ws_url: "wss://ws.astralx.com/market/openapi/spot/websocket".to_string(),
+        perp_ws_url: "wss://ws.astralx.com/market/openapi/future/websocket".to_string(),
+        spot_rest_url: "https://www.astralx.com".to_string(),
+        perp_rest_url: "https://www.astralx.com".to_string(),
+        maker_fee_bps: dec!(8.0),
+        taker_fee_bps: dec!(10.0),
+        perp_taker_fee_bps: dec!(5.0),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExchangesConfig {
     pub binance: ExchangeEndpointConfig,
     pub okx: ExchangeEndpointConfig,
     pub bybit: ExchangeEndpointConfig,
+    #[serde(default = "default_astralx_endpoint")]
+    pub astralx: ExchangeEndpointConfig,
 }
 
 impl ExchangesConfig {
@@ -87,11 +102,12 @@ impl ExchangesConfig {
             ExchangeId::Binance => &self.binance,
             ExchangeId::Okx => &self.okx,
             ExchangeId::Bybit => &self.bybit,
+            ExchangeId::Astralx => &self.astralx,
         }
     }
 
     pub fn enabled_exchanges(&self) -> Vec<ExchangeId> {
-        let mut out = Vec::with_capacity(3);
+        let mut out = Vec::with_capacity(4);
         if self.binance.enabled {
             out.push(ExchangeId::Binance);
         }
@@ -100,6 +116,9 @@ impl ExchangesConfig {
         }
         if self.bybit.enabled {
             out.push(ExchangeId::Bybit);
+        }
+        if self.astralx.enabled {
+            out.push(ExchangeId::Astralx);
         }
         out
     }

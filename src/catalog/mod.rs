@@ -68,6 +68,10 @@ impl InstrumentSpec {
     }
 }
 
+fn default_chain_open() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChainNetworkRoute {
     pub asset: String,
@@ -75,6 +79,8 @@ pub struct ChainNetworkRoute {
     pub binance_open: bool,
     pub okx_open: bool,
     pub bybit_open: bool,
+    #[serde(default = "default_chain_open")]
+    pub astralx_open: bool,
     pub withdraw_fee_asset: Decimal,
     pub withdraw_fee_usd: Decimal,
     pub confirmations: u32,
@@ -87,6 +93,7 @@ impl ChainNetworkRoute {
             ExchangeId::Binance => self.binance_open,
             ExchangeId::Okx => self.okx_open,
             ExchangeId::Bybit => self.bybit_open,
+            ExchangeId::Astralx => self.astralx_open,
         }
     }
 }
@@ -288,6 +295,15 @@ impl InstrumentCatalog {
 
                 // Perp spec for USDT linear pairs (except stable-to-stable)
                 if quote == "USDT" && base != "USDC" && base != "FDUSD" {
+                    let astralx_ct = match base {
+                        "BTC" => dec!(0.001),
+                        "ETH" | "BNB" => dec!(0.01),
+                        "SOL" => dec!(1.0),
+                        "ARB" => dec!(10.0),
+                        "XRP" => dec!(100.0),
+                        "DOGE" => dec!(1000.0),
+                        _ => dec!(1.0),
+                    };
                     let (p_step, ct_mult, f_hours) = match ex {
                         ExchangeId::Okx => (dec!(1), okx_ct, if base == "ARB" { 4 } else { 8 }),
                         ExchangeId::Binance => (step * dec!(10), dec!(1), 8),
@@ -300,6 +316,7 @@ impl InstrumentCatalog {
                                 8
                             },
                         ),
+                        ExchangeId::Astralx => (dec!(1), astralx_ct, 8),
                     };
                     map.insert(
                         (ex, sym.to_string(), InstrumentType::Perp),
@@ -331,6 +348,7 @@ impl InstrumentCatalog {
                 binance_open: true,
                 okx_open: true,
                 bybit_open: true,
+                astralx_open: true,
                 withdraw_fee_asset: dec!(0.10),
                 withdraw_fee_usd: dec!(0.10),
                 confirmations: 12,
@@ -342,6 +360,7 @@ impl InstrumentCatalog {
                 binance_open: true,
                 okx_open: true,
                 bybit_open: true,
+                astralx_open: true,
                 withdraw_fee_asset: dec!(1.00),
                 withdraw_fee_usd: dec!(1.00),
                 confirmations: 20,
@@ -353,6 +372,7 @@ impl InstrumentCatalog {
                 binance_open: true,
                 okx_open: true,
                 bybit_open: false, // Example realistic chain maintenance on one venue!
+                astralx_open: true,
                 withdraw_fee_asset: dec!(0.20),
                 withdraw_fee_usd: dec!(0.20),
                 confirmations: 32,
@@ -364,6 +384,7 @@ impl InstrumentCatalog {
                 binance_open: true,
                 okx_open: true,
                 bybit_open: true,
+                astralx_open: true,
                 withdraw_fee_asset: dec!(0.0001),
                 withdraw_fee_usd: dec!(0.26),
                 confirmations: 12,
@@ -375,6 +396,7 @@ impl InstrumentCatalog {
                 binance_open: true,
                 okx_open: true,
                 bybit_open: true,
+                astralx_open: true,
                 withdraw_fee_asset: dec!(0.0001),
                 withdraw_fee_usd: dec!(4.80),
                 confirmations: 2,
@@ -386,6 +408,7 @@ impl InstrumentCatalog {
                 binance_open: true,
                 okx_open: true,
                 bybit_open: true,
+                astralx_open: true,
                 withdraw_fee_asset: dec!(0.008),
                 withdraw_fee_usd: dec!(0.50),
                 confirmations: 32,

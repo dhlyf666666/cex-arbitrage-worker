@@ -233,9 +233,12 @@ fn test_control_plane_runtime_config_credential_and_venue_isolation_hot_sync() {
             binance_spot_taker_bps: dec!(7.5),
             okx_spot_taker_bps: dec!(8.0),
             bybit_spot_taker_bps: dec!(8.0),
-            isolated_venues: vec![ExchangeId::Okx],
+            astralx_spot_taker_bps: dec!(9.5),
+            isolated_venues: vec![ExchangeId::Okx, ExchangeId::Astralx],
             binance_key: Some("bn_live_key_123456".to_string()),
             binance_secret: Some("bn_live_sec_abcdef".to_string()),
+            astralx_key: Some("ast_live_key_789012".to_string()),
+            astralx_secret: Some("ast_live_sec_fedcba".to_string()),
             ..Default::default()
         }),
     };
@@ -247,11 +250,49 @@ fn test_control_plane_runtime_config_credential_and_venue_isolation_hot_sync() {
     assert_eq!(updated.feed_mode, FeedMode::Live);
     assert_eq!(updated.symbols, vec!["BTC/USDT", "SOL/USDT"]);
     assert_eq!(updated.strategies.spatial.min_net_spread_bps, dec!(14.2));
+    assert_eq!(updated.exchanges.astralx.taker_fee_bps, dec!(9.5));
     assert_eq!(updated.risk.max_order_notional_usd, dec!(12500));
-    assert!(node
-        .risk_engine
-        .status_snapshot()
-        .isolated_venues
-        .contains(&ExchangeId::Okx));
-    assert!(node.credential_vault.masked_status().binance_configured);
+    let iso = node.risk_engine.status_snapshot().isolated_venues;
+    assert!(iso.contains(&ExchangeId::Okx));
+    assert!(iso.contains(&ExchangeId::Astralx));
+    let masked = node.credential_vault.masked_status();
+    assert!(masked.binance_configured);
+    assert!(masked.astralx_configured);
+}
+
+#[test]
+fn test_astralx_v10_worker_signing_and_ws_parsing() {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicU64;
+
+    use cex_arbitrage_worker::execution::live::sign_astralx_query;
+    use cex_arbitrage_worker::market::astralx::{parse_astralx_ws_frame, ParsedAstralxWsFrame};
+
+    let mut params = BTreeMap::new();
+    params.insert("symbol".to_string(), "BTCUSDT_PERP".to_string());
+    params.insert("side".to_string(), "BUY_OPEN".to_string());
+    params.insert("orderType".to_string(), "LIMIT".to_string());
+    params.insert("quantity".to_string(), "2".to_string());
+    params.insert("priceType".to_string(), "INPUT".to_string());
+    params.insert("price".to_string(), "95000".to_string());
+    params.insert("timeInForce".to_string(), "IOC".to_string());
+    params.insert("isCross".to_string(), "true".to_string());
+    params.insert("timestamp".to_string(), "1752974767759".to_string());
+
+    let (query, sig) = sign_astralx_query(&params, "worker_astralx_secret");
+    assert!(query.starts_with("isCross=true&orderType=LIMIT&price=95000&priceType=INPUT&quantity=2&side=BUY_OPEN&symbol=BTCUSDT_PERP&timeInForce=IOC&timestamp=1752974767759"));
+    assert_eq!(sig.len(), 64);
+
+    let known = vec!["BTC/USDT".to_string()];
+    let seq = AtomicU64::new(1);
+    let raw_depth = r#"{"code":0,"data":{"a":[["95010.5","3.20"]],"b":[["95009.0","2.50"]],"s":"BTCUSDT","t":1781778985472},"sendTime":1781778985472,"symbol":"BTCUSDT","topic":"depth_full"}"#;
+    match parse_astralx_ws_frame(raw_depth, &known, InstrumentType::Spot, &seq) {
+        Some(ParsedAstralxWsFrame::OrderBook(book)) => {
+            assert_eq!(book.exchange, ExchangeId::Astralx);
+            assert_eq!(book.symbol, "BTC/USDT");
+            assert_eq!(book.best_bid().unwrap().price, dec!(95009.0));
+            assert_eq!(book.best_ask().unwrap().price, dec!(95010.5));
+        }
+        other => panic!("Expected OrderBook frame, got {:?}", other),
+    }
 }

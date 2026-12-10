@@ -33,6 +33,7 @@ impl ExchangeRttProber {
                 (ExchangeId::Binance, "stream.binance.com:9443"),
                 (ExchangeId::Okx, "ws.okx.com:8443"),
                 (ExchangeId::Bybit, "stream.bybit.com:443"),
+                (ExchangeId::Astralx, "ws.astralx.com:443"),
             ];
             let mut ticker = tokio::time::interval(Duration::from_secs(20));
             ticker.tick().await;

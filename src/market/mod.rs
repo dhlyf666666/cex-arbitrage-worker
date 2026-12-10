@@ -1,3 +1,4 @@
+pub mod astralx;
 pub mod binance;
 pub mod bybit;
 pub mod okx;
@@ -12,6 +13,7 @@ use tokio::task::JoinHandle;
 use tracing::info;
 
 use crate::config::{FeedMode, SystemConfig};
+use crate::execution::live::CredentialVault;
 use crate::market::simulator::{run_market_simulator, SimulationController};
 use crate::market::store::MarketStore;
 use crate::persistence::ConfigManager;
@@ -20,6 +22,7 @@ use crate::types::InstrumentType;
 fn launch_native_ws_generation(
     config: &SystemConfig,
     store: &MarketStore,
+    vault: Option<&CredentialVault>,
     gen_shutdown: &watch::Receiver<bool>,
 ) -> Vec<JoinHandle<()>> {
     let mut handles = Vec::new();
@@ -80,9 +83,30 @@ fn launch_native_ws_generation(
         if !perp_symbols.is_empty() {
             handles.push(tokio::spawn(bybit::run_bybit_feed(
                 config.exchanges.bybit.clone(),
+                perp_symbols.clone(),
+                InstrumentType::Perp,
+                store.clone(),
+                gen_shutdown.clone(),
+            )));
+        }
+    }
+
+    if config.exchanges.astralx.enabled {
+        handles.push(tokio::spawn(astralx::run_astralx_feed(
+            config.exchanges.astralx.clone(),
+            config.symbols.clone(),
+            InstrumentType::Spot,
+            store.clone(),
+            vault.cloned(),
+            gen_shutdown.clone(),
+        )));
+        if !perp_symbols.is_empty() {
+            handles.push(tokio::spawn(astralx::run_astralx_feed(
+                config.exchanges.astralx.clone(),
                 perp_symbols,
                 InstrumentType::Perp,
                 store.clone(),
+                vault.cloned(),
                 gen_shutdown.clone(),
             )));
         }
@@ -92,12 +116,13 @@ fn launch_native_ws_generation(
 }
 
 /// Spawns both the dynamic microstructure simulator AND a reactive **Leased-Symbol WebSocket Supervisor**
-/// that automatically tears down and re-subscribes native Binance/OKX/Bybit streams whenever
-/// the Control-Plane migrates strategy leases or toggles `FeedMode`.
+/// that automatically tears down and re-subscribes native Binance/OKX/Bybit/AstralX streams whenever
+/// the Control-Plane migrates strategy leases, toggles `FeedMode`, or hot-syncs AstralX API keys.
 pub fn spawn_market_feeds(
     config_mgr: &ConfigManager,
     store: &MarketStore,
     sim_controller: &SimulationController,
+    vault: Option<CredentialVault>,
     shutdown: &watch::Receiver<bool>,
 ) -> Vec<JoinHandle<()>> {
     let mut handles = Vec::new();
@@ -111,9 +136,11 @@ pub fn spawn_market_feeds(
         let mut active_mode = initial.feed_mode;
         let mut active_symbols = initial.symbols.clone();
         active_symbols.sort();
+        let mut active_ast_key = vault.as_ref().and_then(|v| v.get().astralx_key);
 
         let (mut gen_tx, gen_rx) = watch::channel(false);
-        let mut gen_handles = launch_native_ws_generation(&initial, &store_ws, &gen_rx);
+        let mut gen_handles =
+            launch_native_ws_generation(&initial, &store_ws, vault.as_ref(), &gen_rx);
 
         let mut watcher = tokio::time::interval(Duration::from_secs(2));
         watcher.tick().await;
@@ -131,16 +158,26 @@ pub fn spawn_market_feeds(
                     let latest = cfg_mgr_ws.get();
                     let mut latest_syms = latest.symbols.clone();
                     latest_syms.sort();
-                    if latest.feed_mode != active_mode || latest_syms != active_symbols {
+                    let latest_ast_key = vault.as_ref().and_then(|v| v.get().astralx_key);
+                    if latest.feed_mode != active_mode
+                        || latest_syms != active_symbols
+                        || latest_ast_key != active_ast_key
+                    {
                         let _ = gen_tx.send(true);
                         for h in gen_handles.drain(..) {
                             h.abort();
                         }
                         active_mode = latest.feed_mode;
                         active_symbols = latest_syms;
+                        active_ast_key = latest_ast_key;
                         let (next_tx, next_rx) = watch::channel(false);
                         gen_tx = next_tx;
-                        gen_handles = launch_native_ws_generation(&latest, &store_ws, &next_rx);
+                        gen_handles = launch_native_ws_generation(
+                            &latest,
+                            &store_ws,
+                            vault.as_ref(),
+                            &next_rx,
+                        );
                     }
                 }
             }

@@ -294,6 +294,9 @@ pub fn apply_control_plane_sync(node: &WorkerExecutionNode, sync: &WorkerCommand
             cfg.exchanges.binance.taker_fee_bps = rt.binance_spot_taker_bps;
             cfg.exchanges.okx.taker_fee_bps = rt.okx_spot_taker_bps;
             cfg.exchanges.bybit.taker_fee_bps = rt.bybit_spot_taker_bps;
+            if rt.astralx_spot_taker_bps > rust_decimal::Decimal::ZERO {
+                cfg.exchanges.astralx.taker_fee_bps = rt.astralx_spot_taker_bps;
+            }
         } else {
             if let Some(sp) = leased_spatial_spread_override {
                 cfg.strategies.spatial.min_net_spread_bps = sp;
@@ -310,7 +313,7 @@ pub fn apply_control_plane_sync(node: &WorkerExecutionNode, sync: &WorkerCommand
     });
 
     if let Some(rt) = rt_opt {
-        for ex in [ExchangeId::Binance, ExchangeId::Okx, ExchangeId::Bybit] {
+        for ex in ExchangeId::ALL {
             node.risk_engine
                 .set_venue_isolated(ex, rt.isolated_venues.contains(&ex));
         }
@@ -320,6 +323,8 @@ pub fn apply_control_plane_sync(node: &WorkerExecutionNode, sync: &WorkerCommand
             || rt.okx_secret.is_some()
             || rt.bybit_key.is_some()
             || rt.bybit_secret.is_some()
+            || rt.astralx_key.is_some()
+            || rt.astralx_secret.is_some()
         {
             node.credential_vault
                 .update(crate::execution::live::UpdateCredentialsPayload {
@@ -330,6 +335,8 @@ pub fn apply_control_plane_sync(node: &WorkerExecutionNode, sync: &WorkerCommand
                     okx_passphrase: rt.okx_passphrase,
                     bybit_key: rt.bybit_key,
                     bybit_secret: rt.bybit_secret,
+                    astralx_key: rt.astralx_key,
+                    astralx_secret: rt.astralx_secret,
                     clear_exchange: None,
                 });
         }
@@ -397,7 +404,7 @@ pub fn apply_control_plane_sync(node: &WorkerExecutionNode, sync: &WorkerCommand
                 "wick_sniper" => node.sim_controller.inject(
                     InjectedScenario::WickDislocation {
                         symbol: "SOL/USDT".to_string(),
-                        target_exchange: ExchangeId::Bybit,
+                        target_exchange: ExchangeId::Astralx,
                         wick_drop_bps: dec!(320),
                     },
                     2_200,

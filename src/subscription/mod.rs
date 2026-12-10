@@ -123,6 +123,7 @@ impl SubscriptionTopic {
                     format!("orderbook.50.{}", ex_sym)
                 }
             },
+            ExchangeId::Astralx => format!("depth_full:{}", ex_sym),
         };
 
         Self {

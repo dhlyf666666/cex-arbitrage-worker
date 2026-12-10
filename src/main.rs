@@ -55,6 +55,9 @@ pub struct WorkerCli {
     #[arg(long, default_value_t = 4)]
     pub bybit_rtt_ms: u64,
 
+    #[arg(long, default_value_t = 6)]
+    pub astralx_rtt_ms: u64,
+
     #[arg(long, default_value = "paper")]
     pub mode: String,
 
@@ -137,6 +140,10 @@ async fn main() -> Result<()> {
             exchange: ExchangeId::Bybit,
             rtt_ms: args.bybit_rtt_ms,
         },
+        VenueLatencyProbe {
+            exchange: ExchangeId::Astralx,
+            rtt_ms: args.astralx_rtt_ms,
+        },
     ]);
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -151,8 +158,13 @@ async fn main() -> Result<()> {
     );
 
     let rtt_handle = rtt_prober.spawn_background_probe(shutdown_rx.clone());
-    let feed_handles =
-        spawn_market_feeds(&cfg_mgr, &node.store, &node.sim_controller, &shutdown_rx);
+    let feed_handles = spawn_market_feeds(
+        &cfg_mgr,
+        &node.store,
+        &node.sim_controller,
+        Some(node.credential_vault.clone()),
+        &shutdown_rx,
+    );
     let runtime_handle = node.spawn_runtime_loop(shutdown_rx.clone());
     let agent_handle = spawn_worker_control_agent(
         WorkerAgentConfig {

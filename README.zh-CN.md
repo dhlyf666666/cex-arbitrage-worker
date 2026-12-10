@@ -44,6 +44,7 @@ cex-arbitrage-worker/
 │   │   ├── binance.rs             # Binance 现货/合约 L2 深度与资金费率 WebSocket 直连器
 │   │   ├── okx.rs                 # OKX v5 Books5 深度与资金费率 WebSocket 直连器
 │   │   ├── bybit.rs               # Bybit v5 统一账户盘口与 Tickers WebSocket 直连器
+│   │   ├── astralx.rs             # AstralX V10 现货/永续 depth_full 与 feeRate WebSocket 直连器
 │   │   ├── store.rs               # DashMap 无锁 L2 订单簿内存库与多档位 VWAP 滑点扫盘计算器
 │   │   ├── rtt_prober.rs          # 交易所网关实时 TCP 握手 RTT 延迟探测器（每 20 秒实测上报）
 │   │   ├── simulator.rs           # 确定性 L2 行情仿真器与单腿故障/脱锚混沌演练注入器
@@ -55,7 +56,7 @@ cex-arbitrage-worker/
 │   │   ├── dislocation.rs         # 小所插针 / 流动性枯竭跨所价格脱锚狙击引擎
 │   │   └── mod.rs                 # 基于脏币对批次的分片沙箱扫描调度器
 │   ├── execution/                 # 并发双腿执行与单腿应急回滚面
-│   │   ├── live.rs                # Binance / OKX / Bybit 原生 HMAC-SHA256 IOC 实盘签名下单执行器
+│   │   ├── live.rs                # Binance / OKX / Bybit / AstralX V10 原生 HMAC-SHA256 IOC 实盘签名下单执行器
 │   │   ├── paper.rs               # 基于真实 L2 盘口深度的 VWAP 仿真成交引擎
 │   │   ├── coordinator.rs         # tokio::join! 双腿并发发单协调器与单腿拒单毫秒级反向平仓回滚器
 │   │   ├── portfolio.rs           # 多所账户余额、保证金占用与库存偏移账本

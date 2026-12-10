@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -12,6 +13,7 @@ use hmac::{Hmac, Mac};
 use parking_lot::RwLock;
 use reqwest::Client;
 use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Sha256;
@@ -21,7 +23,8 @@ use crate::execution::ExchangeExecutor;
 use crate::market::store::MarketStore;
 use crate::persistence::ConfigManager;
 use crate::types::{
-    to_exchange_symbol, ExchangeId, InstrumentType, LegExecutionResult, OrderRequest, Side,
+    split_symbol, to_exchange_symbol, ExchangeId, InstrumentType, LegExecutionResult, OrderRequest,
+    Side,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -70,6 +73,50 @@ pub fn sign_bybit_v5_request(
     hex::encode(mac.finalize().into_bytes())
 }
 
+/// Computes AstralX OpenAPI V10 lowercase-hex HMAC-SHA256 signature over ASCII-lexicographically
+/// sorted non-empty query parameters (including `timestamp`, excluding `signature`).
+pub fn sign_astralx_query(params: &BTreeMap<String, String>, secret: &str) -> (String, String) {
+    let query = params
+        .iter()
+        .filter(|(k, v)| k.as_str() != "signature" && !v.trim().is_empty())
+        .map(|(k, v)| format!("{}={}", k, v.trim()))
+        .collect::<Vec<_>>()
+        .join("&");
+    let mut mac =
+        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts arbitrary key size");
+    mac.update(query.as_bytes());
+    let sig = hex::encode(mac.finalize().into_bytes());
+    (query, sig)
+}
+
+/// Computes AstralX OpenAPI V10 Private User WebSocket handshake signature over
+/// `"{timestamp}\n{nonce}\n{api_key}\n{path}"` (lowercase hex HMAC-SHA256).
+pub fn sign_astralx_user_ws_handshake(
+    secret: &str,
+    timestamp_ms: i64,
+    nonce: &str,
+    api_key: &str,
+    path: &str,
+) -> String {
+    let payload = format!("{}\n{}\n{}\n{}", timestamp_ms, nonce, api_key, path);
+    let mut mac =
+        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts arbitrary key size");
+    mac.update(payload.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+fn astralx_perp_contract_multiplier(symbol: &str) -> Decimal {
+    match split_symbol(symbol).map(|(b, _)| b).unwrap_or(symbol) {
+        "BTC" => dec!(0.001),
+        "ETH" | "BNB" => dec!(0.01),
+        "SOL" => dec!(1),
+        "ARB" => dec!(10),
+        "XRP" => dec!(100),
+        "DOGE" => dec!(1000),
+        _ => dec!(1),
+    }
+}
+
 fn mask_secret(opt: &Option<String>) -> String {
     let Some(s) = opt else {
         return String::new();
@@ -93,6 +140,8 @@ pub struct ExchangeCredentials {
     pub okx_passphrase: Option<String>,
     pub bybit_key: Option<String>,
     pub bybit_secret: Option<String>,
+    pub astralx_key: Option<String>,
+    pub astralx_secret: Option<String>,
 }
 
 impl ExchangeCredentials {
@@ -111,6 +160,8 @@ impl ExchangeCredentials {
             okx_passphrase: non_empty("OKX_PASSPHRASE"),
             bybit_key: non_empty("BYBIT_API_KEY"),
             bybit_secret: non_empty("BYBIT_API_SECRET"),
+            astralx_key: non_empty("ASTRALX_API_KEY"),
+            astralx_secret: non_empty("ASTRALX_API_SECRET"),
         }
     }
 }
@@ -123,6 +174,10 @@ pub struct CredentialsStatusSnapshot {
     pub okx_key_masked: String,
     pub bybit_configured: bool,
     pub bybit_key_masked: String,
+    #[serde(default)]
+    pub astralx_configured: bool,
+    #[serde(default)]
+    pub astralx_key_masked: String,
     pub any_live_ready: bool,
 }
 
@@ -135,6 +190,10 @@ pub struct UpdateCredentialsPayload {
     pub okx_passphrase: Option<String>,
     pub bybit_key: Option<String>,
     pub bybit_secret: Option<String>,
+    #[serde(default)]
+    pub astralx_key: Option<String>,
+    #[serde(default)]
+    pub astralx_secret: Option<String>,
     #[serde(default)]
     pub clear_exchange: Option<ExchangeId>,
 }
@@ -166,6 +225,7 @@ impl CredentialVault {
         let bin_ok = g.binance_key.is_some() && g.binance_secret.is_some();
         let okx_ok = g.okx_key.is_some() && g.okx_secret.is_some() && g.okx_passphrase.is_some();
         let byb_ok = g.bybit_key.is_some() && g.bybit_secret.is_some();
+        let ast_ok = g.astralx_key.is_some() && g.astralx_secret.is_some();
         CredentialsStatusSnapshot {
             binance_configured: bin_ok,
             binance_key_masked: mask_secret(&g.binance_key),
@@ -173,7 +233,9 @@ impl CredentialVault {
             okx_key_masked: mask_secret(&g.okx_key),
             bybit_configured: byb_ok,
             bybit_key_masked: mask_secret(&g.bybit_key),
-            any_live_ready: bin_ok || okx_ok || byb_ok,
+            astralx_configured: ast_ok,
+            astralx_key_masked: mask_secret(&g.astralx_key),
+            any_live_ready: bin_ok || okx_ok || byb_ok || ast_ok,
         }
     }
 
@@ -193,6 +255,10 @@ impl CredentialVault {
                 ExchangeId::Bybit => {
                     g.bybit_key = None;
                     g.bybit_secret = None;
+                }
+                ExchangeId::Astralx => {
+                    g.astralx_key = None;
+                    g.astralx_secret = None;
                 }
             }
         }
@@ -218,6 +284,12 @@ impl CredentialVault {
         }
         if let Some(v) = clean(payload.bybit_secret) {
             g.bybit_secret = Some(v);
+        }
+        if let Some(v) = clean(payload.astralx_key) {
+            g.astralx_key = Some(v);
+        }
+        if let Some(v) = clean(payload.astralx_secret) {
+            g.astralx_secret = Some(v);
         }
     }
 }
@@ -443,6 +515,183 @@ impl LiveRestExecutor {
         let fallback_px = req.limit_price.unwrap_or(Decimal::ZERO);
         Ok((ord_id, req.quantity, fallback_px))
     }
+
+    async fn place_astralx(&self, req: &OrderRequest) -> Result<(String, Decimal, Decimal)> {
+        let creds = self.vault.get();
+        let api_key = creds
+            .astralx_key
+            .as_deref()
+            .context("missing ASTRALX_API_KEY")?;
+        let secret = creds
+            .astralx_secret
+            .as_deref()
+            .context("missing ASTRALX_API_SECRET")?;
+
+        let sys_cfg = self.config_mgr.get();
+        let cfg = &sys_cfg.exchanges.astralx;
+        let symbol = to_exchange_symbol(ExchangeId::Astralx, &req.symbol, req.instrument);
+        let ts = Utc::now().timestamp_millis();
+        let clean_cid = req.client_order_id.replace('-', "");
+
+        match req.instrument {
+            InstrumentType::Spot => {
+                let mut params = BTreeMap::new();
+                params.insert("symbol".to_string(), symbol);
+                params.insert("side".to_string(), req.side.as_upper().to_string());
+                params.insert("quantity".to_string(), req.quantity.normalize().to_string());
+                params.insert("newClientOrderId".to_string(), clean_cid);
+                params.insert("recvWindow".to_string(), "5000".to_string());
+                params.insert("timestamp".to_string(), ts.to_string());
+
+                if let Some(px) = req.limit_price.filter(|p| *p > Decimal::ZERO) {
+                    params.insert("type".to_string(), "LIMIT".to_string());
+                    params.insert("price".to_string(), px.normalize().to_string());
+                    params.insert("timeInForce".to_string(), "IOC".to_string());
+                } else {
+                    params.insert("type".to_string(), "MARKET".to_string());
+                }
+
+                let (query, sig) = sign_astralx_query(&params, secret);
+                let url = format!(
+                    "{}/openapi/spot/order/create?{}&signature={}",
+                    cfg.spot_rest_url.trim_end_matches('/'),
+                    query,
+                    sig
+                );
+
+                let resp: Value = self
+                    .client
+                    .post(&url)
+                    .header("APIKEY-HEADER", api_key)
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+
+                if let Some(code_val) = resp.get("code") {
+                    let ok = code_val.as_i64() == Some(0) || code_val.as_str() == Some("0");
+                    if !ok {
+                        anyhow::bail!("AstralX Spot order rejected: {}", resp);
+                    }
+                }
+                let payload = resp.get("data").filter(|d| d.is_object()).unwrap_or(&resp);
+                let ord_id = payload
+                    .get("orderId")
+                    .and_then(|v| {
+                        v.as_str()
+                            .map(String::from)
+                            .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    })
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("AstralX Spot order missing orderId: {}", resp)
+                    })?;
+
+                let exec_qty = payload
+                    .get("executedQty")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Decimal::from_str(s).ok())
+                    .filter(|q| *q > Decimal::ZERO)
+                    .unwrap_or(req.quantity);
+                let avg_px = payload
+                    .get("avgPrice")
+                    .or_else(|| payload.get("price"))
+                    .and_then(Value::as_str)
+                    .and_then(|s| Decimal::from_str(s).ok())
+                    .filter(|p| *p > Decimal::ZERO)
+                    .or(req.limit_price)
+                    .unwrap_or(Decimal::ZERO);
+
+                Ok((ord_id, exec_qty, avg_px))
+            }
+            InstrumentType::Perp => {
+                let mult = astralx_perp_contract_multiplier(&req.symbol);
+                let contracts = (req.quantity / mult).floor().max(dec!(1));
+                let side = match (req.side, req.is_rollback) {
+                    (Side::Buy, false) => "BUY_OPEN",
+                    (Side::Sell, false) => "SELL_OPEN",
+                    (Side::Buy, true) => "BUY_CLOSE",
+                    (Side::Sell, true) => "SELL_CLOSE",
+                };
+
+                let mut params = BTreeMap::new();
+                params.insert("symbol".to_string(), symbol);
+                params.insert("side".to_string(), side.to_string());
+                params.insert("orderType".to_string(), "LIMIT".to_string());
+                params.insert("quantity".to_string(), contracts.normalize().to_string());
+                params.insert("leverage".to_string(), "1".to_string());
+                params.insert("timeInForce".to_string(), "IOC".to_string());
+                params.insert("clientOrderId".to_string(), clean_cid);
+                params.insert("isCross".to_string(), "true".to_string());
+                params.insert("recvWindow".to_string(), "5000".to_string());
+                params.insert("timestamp".to_string(), ts.to_string());
+
+                if let Some(px) = req.limit_price.filter(|p| *p > Decimal::ZERO) {
+                    params.insert("priceType".to_string(), "INPUT".to_string());
+                    params.insert("price".to_string(), px.normalize().to_string());
+                } else {
+                    params.insert("priceType".to_string(), "MARKET".to_string());
+                    params.insert("price".to_string(), "0".to_string());
+                }
+
+                let (query, sig) = sign_astralx_query(&params, secret);
+                let url = format!(
+                    "{}/openapi/contract/order?{}&signature={}",
+                    cfg.perp_rest_url.trim_end_matches('/'),
+                    query,
+                    sig
+                );
+
+                let resp: Value = self
+                    .client
+                    .post(&url)
+                    .header("APIKEY-HEADER", api_key)
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+
+                let code_ok = resp
+                    .get("code")
+                    .map(|c| c.as_i64() == Some(0) || c.as_str() == Some("0"))
+                    .unwrap_or(false);
+                if !code_ok {
+                    anyhow::bail!("AstralX Perp order rejected: {}", resp);
+                }
+
+                let data = &resp["data"];
+                let ord_id = data
+                    .get("orderId")
+                    .and_then(|v| {
+                        v.as_str()
+                            .map(String::from)
+                            .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    })
+                    .unwrap_or_else(|| "astralx-perp-live".to_string());
+                let exec_contracts = data
+                    .get("executeQty")
+                    .or_else(|| data.get("origQty"))
+                    .and_then(Value::as_str)
+                    .and_then(|s| Decimal::from_str(s).ok())
+                    .filter(|q| *q > Decimal::ZERO)
+                    .unwrap_or(contracts);
+                let filled_base_qty = (exec_contracts * mult).normalize();
+                let avg_px = data
+                    .get("avgPrice")
+                    .or_else(|| data.get("price"))
+                    .and_then(Value::as_str)
+                    .and_then(|s| Decimal::from_str(s).ok())
+                    .filter(|p| *p > Decimal::ZERO)
+                    .or(req.limit_price)
+                    .unwrap_or(Decimal::ZERO);
+
+                Ok((ord_id, filled_base_qty, avg_px))
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -453,6 +702,7 @@ impl ExchangeExecutor for LiveRestExecutor {
             ExchangeId::Binance => self.place_binance(&req).await,
             ExchangeId::Okx => self.place_okx(&req).await,
             ExchangeId::Bybit => self.place_bybit(&req).await,
+            ExchangeId::Astralx => self.place_astralx(&req).await,
         };
 
         let sys_cfg = self.config_mgr.get();

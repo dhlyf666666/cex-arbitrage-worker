@@ -44,6 +44,7 @@ cex-arbitrage-worker/
 │   │   ├── binance.rs             # Direct Binance Spot/Futures L2 Depth & Mark/Funding WebSocket feed
 │   │   ├── okx.rs                 # Direct OKX v5 Books5 & Funding Rate WebSocket feed
 │   │   ├── bybit.rs               # Direct Bybit v5 Unified Orderbook & Tickers WebSocket feed
+│   │   ├── astralx.rs             # Direct AstralX V10 Spot/Future depth_full & feeRate WebSocket feed
 │   │   ├── store.rs               # Lock-free DashMap L2 OrderBook store & multi-level VWAP sweeper
 │   │   ├── rtt_prober.rs          # Live TCP gateway RTT latency prober (20s background measurement)
 │   │   ├── simulator.rs           # Deterministic L2 geometric Brownian simulator & chaos drill injector
@@ -55,7 +56,7 @@ cex-arbitrage-worker/
 │   │   ├── dislocation.rs         # Cross-Venue Liquidity Dislocation & Outage Mean-Reversion Sniper
 │   │   └── mod.rs                 # Sharded dirty-symbol batch evaluator
 │   ├── execution/                 # Dual-Leg Order Execution & Auto-Rollback Plane
-│   │   ├── live.rs                # Native HMAC-SHA256 IOC REST order signers (Binance / OKX / Bybit)
+│   │   ├── live.rs                # Native HMAC-SHA256 IOC REST order signers (Binance / OKX / Bybit / AstralX V10)
 │   │   ├── paper.rs               # Realistic L2 VWAP depth-sweeping paper fill simulator
 │   │   ├── coordinator.rs         # Concurrent tokio::join! dual-leg dispatcher & single-leg emergency unwind
 │   │   ├── portfolio.rs           # Real-time venue balance, margin & inventory skew ledger

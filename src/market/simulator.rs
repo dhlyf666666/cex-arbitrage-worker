@@ -176,11 +176,23 @@ pub async fn run_market_simulator(
                         if natural_pulse && ex == ExchangeId::Bybit && sym == "BTC/USDT" {
                             *offset += if rng.gen_bool(0.5) { 26.0 } else { -26.0 };
                         }
+                        if tick_count.is_multiple_of(29)
+                            && ex == ExchangeId::Astralx
+                            && sym == "SOL/USDT"
+                        {
+                            *offset += if rng.gen_bool(0.5) { 28.0 } else { -28.0 };
+                        }
                         if tick_count.is_multiple_of(31) && ex == ExchangeId::Bybit && sym == "ARB/USDT" {
                             *offset += 29.0;
                         }
                         if tick_count.is_multiple_of(37) && ex == ExchangeId::Binance && sym == "ETH/BTC" {
                             *offset -= 32.0;
+                        }
+                        if tick_count.is_multiple_of(43)
+                            && ex == ExchangeId::Astralx
+                            && sym == "ETH/USDT"
+                        {
+                            *offset -= 27.0;
                         }
 
                         let mut forced_override = false;

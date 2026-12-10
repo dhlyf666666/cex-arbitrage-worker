@@ -47,6 +47,16 @@ maker_fee_bps = "10.0"
 taker_fee_bps = "10.0"
 perp_taker_fee_bps = "5.5"
 
+[exchanges.astralx]
+enabled = true
+spot_ws_url = "wss://ws.astralx.com/market/openapi/spot/websocket"
+perp_ws_url = "wss://ws.astralx.com/market/openapi/future/websocket"
+spot_rest_url = "https://www.astralx.com"
+perp_rest_url = "https://www.astralx.com"
+maker_fee_bps = "8.0"
+taker_fee_bps = "10.0"
+perp_taker_fee_bps = "5.0"
+
 [strategies.spatial]
 enabled = true
 min_net_spread_bps = "4.5"
