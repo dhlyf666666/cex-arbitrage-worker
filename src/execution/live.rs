@@ -297,7 +297,7 @@ impl CredentialVault {
         let bin_ok = g.binance_key.is_some() && g.binance_secret.is_some();
         let okx_ok = g.okx_key.is_some() && g.okx_secret.is_some() && g.okx_passphrase.is_some();
         let byb_ok = g.bybit_key.is_some() && g.bybit_secret.is_some();
-        let ast_ok = g.astralx_key.is_some() && g.astralx_secret.is_some();
+        let ast_ok = g.astralx_key.is_some();
         let hot_ok = g.hotcoin_key.is_some() && g.hotcoin_secret.is_some();
         CredentialsStatusSnapshot {
             binance_configured: bin_ok,
@@ -610,7 +610,8 @@ impl LiveRestExecutor {
         let secret = creds
             .astralx_secret
             .as_deref()
-            .context("missing ASTRALX_API_SECRET")?;
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(api_key);
 
         let sys_cfg = self.config_mgr.get();
         let cfg = &sys_cfg.exchanges.astralx;

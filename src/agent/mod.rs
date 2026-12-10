@@ -325,33 +325,7 @@ pub fn apply_control_plane_sync(node: &WorkerExecutionNode, sync: &WorkerCommand
             node.risk_engine
                 .set_venue_isolated(ex, rt.isolated_venues.contains(&ex));
         }
-        if rt.binance_key.is_some()
-            || rt.binance_secret.is_some()
-            || rt.okx_key.is_some()
-            || rt.okx_secret.is_some()
-            || rt.bybit_key.is_some()
-            || rt.bybit_secret.is_some()
-            || rt.astralx_key.is_some()
-            || rt.astralx_secret.is_some()
-            || rt.hotcoin_key.is_some()
-            || rt.hotcoin_secret.is_some()
-        {
-            node.credential_vault
-                .update(crate::execution::live::UpdateCredentialsPayload {
-                    binance_key: rt.binance_key,
-                    binance_secret: rt.binance_secret,
-                    okx_key: rt.okx_key,
-                    okx_secret: rt.okx_secret,
-                    okx_passphrase: rt.okx_passphrase,
-                    bybit_key: rt.bybit_key,
-                    bybit_secret: rt.bybit_secret,
-                    astralx_key: rt.astralx_key,
-                    astralx_secret: rt.astralx_secret,
-                    hotcoin_key: rt.hotcoin_key,
-                    hotcoin_secret: rt.hotcoin_secret,
-                    clear_exchange: None,
-                });
-        }
+        sync_worker_credentials(&node.credential_vault, &rt);
     }
 
     node.rebuild_shard_index(&active_syms_vec, &strategy_bindings);
@@ -425,4 +399,42 @@ pub fn apply_control_plane_sync(node: &WorkerExecutionNode, sync: &WorkerCommand
             }
         }
     }
+}
+
+/// 将管理控制面下发的各交易所密钥状态同步至工作节点内存 `CredentialVault`，支持新增、替换与清空实时生效。
+fn sync_worker_credentials(
+    vault: &crate::execution::live::CredentialVault,
+    rt: &crate::types::WorkerRuntimeConfigSync,
+) {
+    use crate::execution::live::UpdateCredentialsPayload;
+
+    let clear_if_absent = |ex: ExchangeId, has_remote: bool, env_var: &str| {
+        if !has_remote && std::env::var(env_var).map_or(true, |v| v.trim().is_empty()) {
+            vault.update(UpdateCredentialsPayload {
+                clear_exchange: Some(ex),
+                ..Default::default()
+            });
+        }
+    };
+
+    clear_if_absent(ExchangeId::Binance, rt.binance_key.is_some(), "BINANCE_API_KEY");
+    clear_if_absent(ExchangeId::Okx, rt.okx_key.is_some(), "OKX_API_KEY");
+    clear_if_absent(ExchangeId::Bybit, rt.bybit_key.is_some(), "BYBIT_API_KEY");
+    clear_if_absent(ExchangeId::Astralx, rt.astralx_key.is_some(), "ASTRALX_API_KEY");
+    clear_if_absent(ExchangeId::Hotcoin, rt.hotcoin_key.is_some(), "HOTCOIN_API_KEY");
+
+    vault.update(UpdateCredentialsPayload {
+        binance_key: rt.binance_key.clone(),
+        binance_secret: rt.binance_secret.clone(),
+        okx_key: rt.okx_key.clone(),
+        okx_secret: rt.okx_secret.clone(),
+        okx_passphrase: rt.okx_passphrase.clone(),
+        bybit_key: rt.bybit_key.clone(),
+        bybit_secret: rt.bybit_secret.clone(),
+        astralx_key: rt.astralx_key.clone(),
+        astralx_secret: rt.astralx_secret.clone(),
+        hotcoin_key: rt.hotcoin_key.clone(),
+        hotcoin_secret: rt.hotcoin_secret.clone(),
+        clear_exchange: None,
+    });
 }

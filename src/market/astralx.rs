@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::env;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -191,6 +192,150 @@ pub fn parse_astralx_ws_frame(
     }
 }
 
+/// AstralX 单次 WebSocket 会话退出原因：正常停机退出，或订阅握手期识别到交易所未上架的交易对需自动剔除后重连。
+enum AstralxConnectOutcome {
+    Shutdown,
+    UnsupportedSymbol(String),
+}
+
+/// 解析单条 AstralX 文本帧并将有效盘口或资金费率写入 `MarketStore`；若服务端发来 JSON `"ping"` 则返回需回包的 `pong` 时间戳。
+fn dispatch_astralx_text_frame(
+    text: &str,
+    symbols: &[String],
+    instrument: InstrumentType,
+    seq_counter: &AtomicU64,
+    store: &MarketStore,
+) -> Option<i64> {
+    if let Ok(v) = serde_json::from_str::<Value>(text) {
+        if let Some(ping_ts) = v.get("ping").and_then(parse_i64_value) {
+            return Some(ping_ts);
+        }
+    }
+    match parse_astralx_ws_frame(text, symbols, instrument, seq_counter) {
+        Some(ParsedAstralxWsFrame::OrderBook(book)) => {
+            store.update_book(book);
+        }
+        Some(ParsedAstralxWsFrame::Funding {
+            symbol,
+            funding_rate,
+            next_funding_time_ms,
+            timestamp_ms,
+        }) => {
+            let mark = store
+                .get_book(ExchangeId::Astralx, &symbol, InstrumentType::Perp)
+                .and_then(|b| b.mid_price())
+                .unwrap_or(Decimal::ZERO);
+            let index = store
+                .get_book(ExchangeId::Astralx, &symbol, InstrumentType::Spot)
+                .and_then(|b| b.mid_price())
+                .unwrap_or(mark);
+            store.update_funding(FundingRateTick {
+                exchange: ExchangeId::Astralx,
+                symbol,
+                funding_rate,
+                mark_price: mark,
+                index_price: index,
+                next_funding_time_ms,
+                timestamp_ms,
+                source: FeedSource::LiveWs,
+            });
+        }
+        Some(ParsedAstralxWsFrame::Pong(_)) | None => {}
+    }
+    None
+}
+
+/// 判断订阅握手期间收到的文本帧是否为 `500015 Invalid symbol` 拒绝响应或目标 `sub_id` 订阅成功确认。
+fn inspect_sub_ack_frame(text: &str, expected_id: &str) -> (bool, bool) {
+    let Ok(val) = serde_json::from_str::<Value>(text) else {
+        return (false, false);
+    };
+    let code_str = val
+        .get("code")
+        .and_then(|c| {
+            c.as_str()
+                .map(String::from)
+                .or_else(|| c.as_i64().map(|n| n.to_string()))
+        })
+        .unwrap_or_default();
+    if code_str == "500015" {
+        return (false, true);
+    }
+    let is_ack = val.get("event").and_then(Value::as_str) == Some("sub")
+        && val.get("id").and_then(Value::as_str) == Some(expected_id)
+        && (code_str.is_empty() || code_str == "0");
+    (is_ack, false)
+}
+
+type AstralxWsStream = tokio_tungstenite::WebSocketStream<
+    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+>;
+
+/// 向 AstralX WebSocket 发送单个交易对的深度与资金费率订阅，并等待确认帧以识别 `500015 Invalid symbol`。
+async fn subscribe_single_astralx_pair(
+    ws: &mut AstralxWsStream,
+    ex_sym: &str,
+    all_symbols: &[String],
+    instrument: InstrumentType,
+    seq_counter: &AtomicU64,
+    store: &MarketStore,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<Option<AstralxConnectOutcome>> {
+    let sub_id = format!("depth_{}", ex_sym);
+    let depth_sub = json!({
+        "id": sub_id,
+        "topic": "depth_full",
+        "event": "sub",
+        "symbol": ex_sym,
+        "params": { "binary": false, "scale": 1 }
+    });
+    ws.send(Message::Text(depth_sub.to_string())).await?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+    while tokio::time::Instant::now() < deadline {
+        let next_evt = tokio::select! {
+            _ = shutdown.changed() => return Ok(Some(AstralxConnectOutcome::Shutdown)),
+            _ = tokio::time::sleep_until(deadline) => break,
+            msg = ws.next() => msg,
+        };
+        let Some(raw_msg) = next_evt else {
+            return Ok(Some(AstralxConnectOutcome::UnsupportedSymbol(ex_sym.to_string())));
+        };
+        match raw_msg? {
+            Message::Text(text) => {
+                if let Some(ping_ts) = dispatch_astralx_text_frame(&text, all_symbols, instrument, seq_counter, store) {
+                    ws.send(Message::Text(json!({ "pong": ping_ts }).to_string())).await?;
+                }
+                let (acked, invalid) = inspect_sub_ack_frame(&text, &sub_id);
+                if invalid {
+                    return Ok(Some(AstralxConnectOutcome::UnsupportedSymbol(ex_sym.to_string())));
+                }
+                if acked {
+                    break;
+                }
+            }
+            Message::Ping(payload) => ws.send(Message::Pong(payload)).await?,
+            Message::Close(_) => {
+                return Ok(Some(AstralxConnectOutcome::UnsupportedSymbol(ex_sym.to_string())));
+            }
+            _ => {}
+        }
+    }
+
+    if instrument == InstrumentType::Perp {
+        let fee_sub = json!({
+            "id": format!("fundRate_{}", ex_sym),
+            "topic": "feeRate",
+            "event": "sub",
+            "symbol": ex_sym,
+            "params": { "binary": false }
+        });
+        ws.send(Message::Text(fee_sub.to_string())).await?;
+    }
+    Ok(None)
+}
+
+/// 维持工作节点 AstralX 行情 WebSocket 长连接：自动识别并跳过 `500015 Invalid symbol` 未上架币对。
 pub async fn run_astralx_feed(
     cfg: ExchangeEndpointConfig,
     symbols: Vec<String>,
@@ -204,63 +349,50 @@ pub async fn run_astralx_feed(
         InstrumentType::Perp => cfg.perp_ws_url.clone(),
     };
 
+    let mut unsupported_ex_syms: HashSet<String> = HashSet::new();
     let mut backoff_secs = 3u64;
     let mut auth_fail_count = 0u64;
     loop {
         if *shutdown.borrow() || symbols.is_empty() {
             break;
         }
+        let active_symbols: Vec<String> = symbols
+            .iter()
+            .filter(|s| !unsupported_ex_syms.contains(&to_exchange_symbol(ExchangeId::Astralx, s, instrument)))
+            .cloned()
+            .collect();
+        if active_symbols.is_empty() {
+            let _ = shutdown.changed().await;
+            break;
+        }
+
         let active_key = vault
             .as_ref()
             .and_then(|v| v.get().astralx_key)
-            .or_else(|| {
-                env::var("ASTRALX_API_KEY")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            });
+            .or_else(|| env::var("ASTRALX_API_KEY").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
 
-        match connect_astralx_once(
-            &url,
-            &symbols,
-            instrument,
-            &store,
-            active_key.as_deref(),
-            &mut shutdown,
-        )
-        .await
-        {
-            Ok(()) => break,
+        match connect_astralx_once(&url, &active_symbols, instrument, &store, active_key.as_deref(), &mut shutdown).await {
+            Ok(AstralxConnectOutcome::Shutdown) => break,
+            Ok(AstralxConnectOutcome::UnsupportedSymbol(bad_sym)) => {
+                if unsupported_ex_syms.insert(bad_sym.clone()) {
+                    info!(exchange = "astralx", instrument = %instrument, symbol = %bad_sym, "AstralX 未上架该交易对 (500015)，已自动跳过并立即重连其余币对");
+                }
+                backoff_secs = 3;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
             Err(err) => {
                 let err_str = err.to_string();
-                store.record_feed_error(
-                    ExchangeId::Astralx,
-                    format!("{} WS: {}", instrument, err_str),
-                );
-                let is_auth = err_str.contains("401")
-                    || err_str.contains("403")
-                    || err_str.contains("Unauthorized");
+                store.record_feed_error(ExchangeId::Astralx, format!("{} WS: {}", instrument, err_str));
+                let is_auth = err_str.contains("401") || err_str.contains("403") || err_str.contains("Unauthorized");
                 if is_auth {
                     auth_fail_count += 1;
                     if auth_fail_count == 1 || auth_fail_count.is_multiple_of(10) {
-                        warn!(
-                            exchange = "astralx",
-                            instrument = %instrument,
-                            error = %err_str,
-                            attempts = auth_fail_count,
-                            "AstralX OpenAPI V10 行情流要求 API Key 鉴权，未配置密钥时暂停 60s 后重试"
-                        );
+                        warn!(exchange = "astralx", instrument = %instrument, error = %err_str, attempts = auth_fail_count, "AstralX OpenAPI V10 行情流要求 API Key 鉴权，未配置密钥时暂停 60s 后重试");
                     }
                     backoff_secs = 60;
                 } else {
                     auth_fail_count = 0;
-                    warn!(
-                        exchange = "astralx",
-                        instrument = %instrument,
-                        error = %err_str,
-                        retry_secs = backoff_secs,
-                        "AstralX 行情 WebSocket 连接中断，准备自动重连"
-                    );
+                    warn!(exchange = "astralx", instrument = %instrument, error = %err_str, retry_secs = backoff_secs, "AstralX 行情 WebSocket 连接中断，准备自动重连");
                 }
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
@@ -272,6 +404,7 @@ pub async fn run_astralx_feed(
     }
 }
 
+/// 建立单次 AstralX WebSocket 连接：逐个交易对校验订阅确认帧后进入常态低延迟接收与 JSON 心跳循环。
 async fn connect_astralx_once(
     url: &str,
     symbols: &[String],
@@ -279,53 +412,30 @@ async fn connect_astralx_once(
     store: &MarketStore,
     api_key: Option<&str>,
     shutdown: &mut watch::Receiver<bool>,
-) -> Result<()> {
+) -> Result<AstralxConnectOutcome> {
     let mut request = url.into_client_request()?;
-    if let Some(key) = api_key {
-        let trimmed = key.trim();
-        if !trimmed.is_empty() {
-            if let Ok(hv) = HeaderValue::from_str(trimmed) {
-                request.headers_mut().insert("APIKEY-HEADER", hv);
-            }
+    if let Some(trimmed) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(hv) = HeaderValue::from_str(trimmed) {
+            request.headers_mut().insert("APIKEY-HEADER", hv);
         }
     }
 
     let (mut ws, _) = connect_async(request).await?;
-    info!(
-        "Connected to AstralX V10 {} WebSocket ({} pairs)",
-        instrument,
-        symbols.len()
-    );
+    let seq_counter = AtomicU64::new(1);
 
     for s in symbols {
         let ex_sym = to_exchange_symbol(ExchangeId::Astralx, s, instrument);
-        let depth_sub = json!({
-            "id": format!("depth_{}", ex_sym),
-            "topic": "depth_full",
-            "event": "sub",
-            "symbol": ex_sym,
-            "params": {
-                "binary": false,
-                "scale": 1
-            }
-        });
-        ws.send(Message::Text(depth_sub.to_string())).await?;
-
-        if instrument == InstrumentType::Perp {
-            let fee_sub = json!({
-                "id": format!("fundRate_{}", ex_sym),
-                "topic": "feeRate",
-                "event": "sub",
-                "symbol": ex_sym,
-                "params": {
-                    "binary": false
-                }
-            });
-            ws.send(Message::Text(fee_sub.to_string())).await?;
+        if let Some(outcome) = subscribe_single_astralx_pair(
+            &mut ws, &ex_sym, symbols, instrument, &seq_counter, store, shutdown,
+        )
+        .await?
+        {
+            let _ = ws.close(None).await;
+            return Ok(outcome);
         }
     }
 
-    let seq_counter = AtomicU64::new(1);
+    info!("Connected to AstralX V10 {} WebSocket ({} active pairs)", instrument, symbols.len());
     let mut ping_interval = tokio::time::interval(Duration::from_secs(20));
     ping_interval.tick().await;
 
@@ -333,10 +443,11 @@ async fn connect_astralx_once(
         tokio::select! {
             _ = shutdown.changed() => {
                 let _ = ws.close(None).await;
-                return Ok(());
+                return Ok(AstralxConnectOutcome::Shutdown);
             }
             _ = ping_interval.tick() => {
-                ws.send(Message::Text("ping".to_string())).await?;
+                let ping_msg = json!({ "ping": Utc::now().timestamp_millis() }).to_string();
+                ws.send(Message::Text(ping_msg)).await?;
             }
             msg = ws.next() => {
                 let Some(msg) = msg else {
@@ -344,42 +455,17 @@ async fn connect_astralx_once(
                 };
                 match msg? {
                     Message::Text(text) => {
-                        match parse_astralx_ws_frame(&text, symbols, instrument, &seq_counter) {
-                            Some(ParsedAstralxWsFrame::OrderBook(book)) => {
-                                store.update_book(book);
-                            }
-                            Some(ParsedAstralxWsFrame::Funding {
-                                symbol,
-                                funding_rate,
-                                next_funding_time_ms,
-                                timestamp_ms,
-                            }) => {
-                                let mark = store
-                                    .get_book(ExchangeId::Astralx, &symbol, InstrumentType::Perp)
-                                    .and_then(|b| b.mid_price())
-                                    .unwrap_or(Decimal::ZERO);
-                                let index = store
-                                    .get_book(ExchangeId::Astralx, &symbol, InstrumentType::Spot)
-                                    .and_then(|b| b.mid_price())
-                                    .unwrap_or(mark);
-                                store.update_funding(FundingRateTick {
-                                    exchange: ExchangeId::Astralx,
-                                    symbol,
-                                    funding_rate,
-                                    mark_price: mark,
-                                    index_price: index,
-                                    next_funding_time_ms,
-                                    timestamp_ms,
-                                    source: FeedSource::LiveWs,
-                                });
-                            }
-                            Some(ParsedAstralxWsFrame::Pong(_)) | None => {}
+                        if let Some(ping_ts) = dispatch_astralx_text_frame(&text, symbols, instrument, &seq_counter, store) {
+                            ws.send(Message::Text(json!({ "pong": ping_ts }).to_string())).await?;
                         }
                     }
-                    Message::Ping(payload) => {
-                        ws.send(Message::Pong(payload)).await?;
+                    Message::Ping(payload) => ws.send(Message::Pong(payload)).await?,
+                    Message::Close(cf) => {
+                        let detail = cf
+                            .map(|f| format!("code={} reason={}", f.code, f.reason))
+                            .unwrap_or_else(|| "no_frame".to_string());
+                        anyhow::bail!("AstralX WS server sent close ({})", detail);
                     }
-                    Message::Close(_) => anyhow::bail!("AstralX WS server sent close"),
                     _ => {}
                 }
             }
