@@ -7,16 +7,51 @@ use crate::execution::portfolio::AccountPortfolio;
 use crate::market::store::MarketStore;
 use crate::strategy::ArbitrageStrategy;
 use crate::types::{
-    split_symbol, ArbitrageOpportunity, ExchangeId, InstrumentType, PlannedLeg, Side, StrategyKind,
+    split_symbol, ArbitrageOpportunity, ExchangeId, InstrumentType, OrderBookSnapshot, PlannedLeg,
+    Side, StrategyKind,
 };
 
-/// 6th Arbitrage Archetype: **Anchor-Target Price Dislocation & Wick Mean-Reversion Sniper**.
+/// 主从盘价格脱离与异常插针均值回归狙击策略。
 ///
-/// Captures flash-wick liquidity vacuums and stale-quote dislocations (`160..1200 bps`) on thin/lagging
-/// exchanges while enforcing Dual-Anchor Consensus (`Binance + OKX` aligned within `<= 25 bps`)
-/// and instantly locking directional market Beta with a `1x Perp` (or Spot) hedge on the primary anchor venue.
+/// 支持两种运行拓扑：
+/// 1. 1 主 1 从（仅开启主交易所与套利目标所 2 家交易所时），直接以主交易所盘口价格作为公允基准检测脱离并瞬间对冲；
+/// 2. 多所环境（>= 3 家交易所均有实时盘口时），校验主交易所与至少一家独立参考所价差 `<= max_anchor_divergence_bps`，防止全市场无序暴跌误判。
 pub struct DislocationWickSniperStrategy {
     static_cfg: Option<DislocationStrategyConfig>,
+}
+
+struct DislocationEvalContext<'a> {
+    cfg: &'a DislocationStrategyConfig,
+    symbol: &'a str,
+    target_ex: ExchangeId,
+    target_spot: &'a OrderBookSnapshot,
+    primary_anchor: ExchangeId,
+    consensus_mid: Decimal,
+    store: &'a MarketStore,
+    exchanges: &'a ExchangesConfig,
+    portfolio: Option<&'a AccountPortfolio>,
+    now_ms: i64,
+}
+
+fn anchor_liquidity_rank(ex: ExchangeId) -> u8 {
+    match ex.as_str() {
+        "binance" => 0,
+        "okx" => 1,
+        "bybit" => 2,
+        _ => 3,
+    }
+}
+
+fn opportunity_anchor_exchange(opp: &ArbitrageOpportunity) -> ExchangeId {
+    if opp.route_key.contains("->hedge-") {
+        opp.legs
+            .get(1)
+            .map_or(ExchangeId::Binance, |leg| leg.exchange)
+    } else {
+        opp.legs
+            .first()
+            .map_or(ExchangeId::Binance, |leg| leg.exchange)
+    }
 }
 
 impl DislocationWickSniperStrategy {
@@ -28,6 +63,224 @@ impl DislocationWickSniperStrategy {
 
     pub fn dynamic() -> Self {
         Self { static_cfg: None }
+    }
+
+    /// 校验候选主交易所公允基准价：双所模式下直接使用主盘中间价；三所及以上模式下要求至少一家第三方参考盘口与主盘保持共识。
+    fn resolve_anchor_consensus_mid(
+        cfg: &DislocationStrategyConfig,
+        venue_books: &[(ExchangeId, Decimal, std::sync::Arc<OrderBookSnapshot>)],
+        target_idx: usize,
+        anchor_idx: usize,
+    ) -> Option<Decimal> {
+        let anchor_mid = venue_books[anchor_idx].1;
+        if anchor_mid <= Decimal::ZERO {
+            return None;
+        }
+        if venue_books.len() == 2 {
+            return Some(anchor_mid);
+        }
+
+        for (idx, &(_, ref_mid, _)) in venue_books.iter().enumerate() {
+            if idx == target_idx || idx == anchor_idx || ref_mid <= Decimal::ZERO {
+                continue;
+            }
+            let avg_mid = (anchor_mid + ref_mid) / dec!(2);
+            let div_bps = (((anchor_mid - ref_mid).abs() / avg_mid) * dec!(10000)).round_dp(2);
+            if div_bps <= cfg.max_anchor_divergence_bps {
+                return Some(avg_mid);
+            }
+        }
+        None
+    }
+
+    /// 检测目标从盘向下插针机会：在目标从盘买入低价现货，同时在主交易所卖出永续合约（或现货）锁定净敞口。
+    fn evaluate_downward_wick(ctx: &DislocationEvalContext<'_>) -> Option<ArbitrageOpportunity> {
+        let buy_fill = ctx.target_spot.vwap_buy_by_quote(ctx.cfg.target_notional_usd)?;
+        let base_qty = buy_fill.base_qty.round_dp(6);
+        if base_qty <= Decimal::ZERO || buy_fill.avg_price <= Decimal::ZERO {
+            return None;
+        }
+
+        let (hedge_inst, hedge_fill) = Self::select_anchor_sell_hedge(ctx, base_qty)?;
+        let gross_bps = (((hedge_fill.avg_price - buy_fill.avg_price) / buy_fill.avg_price)
+            * dec!(10000))
+        .round_dp(2);
+        if gross_bps < ctx.cfg.min_dislocation_bps || gross_bps > ctx.cfg.max_dislocation_bps {
+            return None;
+        }
+
+        let buy_fee_bps = ctx.exchanges.get(ctx.target_ex).taker_fee_bps;
+        let hedge_fee_bps = match hedge_inst {
+            InstrumentType::Perp => ctx.exchanges.get(ctx.primary_anchor).perp_taker_fee_bps,
+            InstrumentType::Spot => ctx.exchanges.get(ctx.primary_anchor).taker_fee_bps,
+        };
+        let total_fees_bps = (buy_fee_bps + hedge_fee_bps).round_dp(2);
+        let net_bps = (gross_bps - total_fees_bps - dec!(2.0)).round_dp(2);
+        if net_bps <= Decimal::ZERO {
+            return None;
+        }
+
+        let notional_usd = ctx.store.quote_to_usd(ctx.symbol, buy_fill.quote_qty).round_dp(2);
+        let expected_profit_usd = ((notional_usd * net_bps) / dec!(10000)).round_dp(4);
+
+        Some(ArbitrageOpportunity {
+            id: Uuid::new_v4(),
+            strategy: StrategyKind::Dislocation,
+            route_key: format!(
+                "dislocation:{}:buy-{}->hedge-{}",
+                ctx.symbol,
+                ctx.target_ex.as_str(),
+                ctx.primary_anchor.as_str()
+            ),
+            summary: format!(
+                "Wick Snipe {} Spot Buy on {} @ {:.4} (-{:.0} bps vs Anchor {}) + {:?} Sell Hedge on {} @ {:.4}",
+                ctx.symbol,
+                ctx.target_ex,
+                buy_fill.avg_price,
+                gross_bps,
+                ctx.primary_anchor,
+                hedge_inst,
+                ctx.primary_anchor,
+                hedge_fill.avg_price
+            ),
+            gross_edge_bps: gross_bps,
+            estimated_fees_bps: total_fees_bps,
+            net_edge_bps: net_bps,
+            notional_usd,
+            expected_profit_usd,
+            annualized_yield_pct: None,
+            legs: vec![
+                PlannedLeg {
+                    leg_index: 0,
+                    exchange: ctx.target_ex,
+                    symbol: ctx.symbol.to_string(),
+                    instrument: InstrumentType::Spot,
+                    side: Side::Buy,
+                    expected_price: buy_fill.avg_price.round_dp(6),
+                    quantity: base_qty,
+                },
+                PlannedLeg {
+                    leg_index: 1,
+                    exchange: ctx.primary_anchor,
+                    symbol: ctx.symbol.to_string(),
+                    instrument: hedge_inst,
+                    side: Side::Sell,
+                    expected_price: hedge_fill.avg_price.round_dp(6),
+                    quantity: base_qty,
+                },
+            ],
+            detected_at_ms: ctx.now_ms,
+        })
+    }
+
+    fn select_anchor_sell_hedge(
+        ctx: &DislocationEvalContext<'_>,
+        base_qty: Decimal,
+    ) -> Option<(InstrumentType, crate::types::VwapFill)> {
+        if ctx.cfg.hedge_with_anchor_perp {
+            if let Some(perp_book) =
+                ctx.store
+                    .get_book(ctx.primary_anchor, ctx.symbol, InstrumentType::Perp)
+            {
+                if let Some(fill) = perp_book.vwap_sell_base(base_qty) {
+                    return Some((InstrumentType::Perp, fill));
+                }
+            }
+        }
+        let spot_book = ctx
+            .store
+            .get_book(ctx.primary_anchor, ctx.symbol, InstrumentType::Spot)?;
+        spot_book
+            .vwap_sell_base(base_qty)
+            .map(|fill| (InstrumentType::Spot, fill))
+    }
+
+    /// 检测目标从盘向上插针机会：在目标从盘高价卖出现货库存，同时在主交易所买入等量现货补回仓位。
+    fn evaluate_upward_spike(ctx: &DislocationEvalContext<'_>) -> Option<ArbitrageOpportunity> {
+        let (base_asset, _) = split_symbol(ctx.symbol)?;
+        let approx_qty = (ctx.cfg.target_notional_usd / ctx.consensus_mid).round_dp(6);
+        let has_inv = ctx
+            .portfolio
+            .map(|p| p.spot_balance(ctx.target_ex, base_asset) >= approx_qty)
+            .unwrap_or(true);
+        if !has_inv || approx_qty <= Decimal::ZERO {
+            return None;
+        }
+
+        let sell_fill = ctx.target_spot.vwap_sell_base(approx_qty)?;
+        let anchor_spot = ctx
+            .store
+            .get_book(ctx.primary_anchor, ctx.symbol, InstrumentType::Spot)?;
+        let buy_back = anchor_spot.vwap_buy_base(approx_qty)?;
+        if buy_back.avg_price <= Decimal::ZERO {
+            return None;
+        }
+
+        let gross_bps = (((sell_fill.avg_price - buy_back.avg_price) / buy_back.avg_price)
+            * dec!(10000))
+        .round_dp(2);
+        if gross_bps < ctx.cfg.min_dislocation_bps || gross_bps > ctx.cfg.max_dislocation_bps {
+            return None;
+        }
+
+        let fees_bps = (ctx.exchanges.get(ctx.target_ex).taker_fee_bps
+            + ctx.exchanges.get(ctx.primary_anchor).taker_fee_bps)
+            .round_dp(2);
+        let net_bps = (gross_bps - fees_bps - dec!(2.0)).round_dp(2);
+        if net_bps <= Decimal::ZERO {
+            return None;
+        }
+
+        let notional_usd = ctx.store.quote_to_usd(ctx.symbol, buy_back.quote_qty).round_dp(2);
+        let expected_profit_usd = ((notional_usd * net_bps) / dec!(10000)).round_dp(4);
+
+        Some(ArbitrageOpportunity {
+            id: Uuid::new_v4(),
+            strategy: StrategyKind::Dislocation,
+            route_key: format!(
+                "dislocation:{}:buy-{}->sell-{}",
+                ctx.symbol,
+                ctx.primary_anchor.as_str(),
+                ctx.target_ex.as_str()
+            ),
+            summary: format!(
+                "Spike Snipe {} Spot Sell on {} @ {:.4} (+{:.0} bps vs Anchor {}) + Spot Buy Replenish on {} @ {:.4}",
+                ctx.symbol,
+                ctx.target_ex,
+                sell_fill.avg_price,
+                gross_bps,
+                ctx.primary_anchor,
+                ctx.primary_anchor,
+                buy_back.avg_price
+            ),
+            gross_edge_bps: gross_bps,
+            estimated_fees_bps: fees_bps,
+            net_edge_bps: net_bps,
+            notional_usd,
+            expected_profit_usd,
+            annualized_yield_pct: None,
+            legs: vec![
+                PlannedLeg {
+                    leg_index: 0,
+                    exchange: ctx.primary_anchor,
+                    symbol: ctx.symbol.to_string(),
+                    instrument: InstrumentType::Spot,
+                    side: Side::Buy,
+                    expected_price: buy_back.avg_price.round_dp(6),
+                    quantity: approx_qty,
+                },
+                PlannedLeg {
+                    leg_index: 1,
+                    exchange: ctx.target_ex,
+                    symbol: ctx.symbol.to_string(),
+                    instrument: InstrumentType::Spot,
+                    side: Side::Sell,
+                    expected_price: sell_fill.avg_price.round_dp(6),
+                    quantity: approx_qty,
+                },
+            ],
+            detected_at_ms: ctx.now_ms,
+        })
     }
 
     pub fn evaluate_for_symbols(
@@ -42,14 +295,12 @@ impl DislocationWickSniperStrategy {
             return Vec::new();
         }
         let enabled_venues = exchanges.enabled_exchanges();
-        if enabled_venues.len() < 3 {
+        if enabled_venues.len() < 2 {
             return Vec::new();
         }
 
         let mut opportunities = Vec::new();
-
         for symbol in symbols_subset {
-            // Gather fresh Spot books across all enabled exchanges
             let mut venue_books = Vec::with_capacity(enabled_venues.len());
             for &ex in &enabled_venues {
                 if let Some(book) = store.get_book(ex, symbol, InstrumentType::Spot) {
@@ -58,244 +309,51 @@ impl DislocationWickSniperStrategy {
                     }
                 }
             }
-            if venue_books.len() < 3 {
+            if venue_books.len() < 2 {
                 continue;
             }
 
-            // Test each exchange as candidate dislocated target against the other two as Dual-Anchor Consensus
             for target_idx in 0..venue_books.len() {
-                let (target_ex, _target_mid, ref target_spot) = venue_books[target_idx];
-                let anchors: Vec<_> = venue_books
-                    .iter()
-                    .enumerate()
-                    .filter(|(idx, _)| *idx != target_idx)
-                    .map(|(_, item)| item)
-                    .collect();
-                if anchors.len() < 2 {
-                    continue;
-                }
-
-                let (anc_a_ex, anc_a_mid, _) = anchors[0];
-                let (anc_b_ex, anc_b_mid, _) = anchors[1];
-                let consensus_mid = (*anc_a_mid + *anc_b_mid) / dec!(2);
-                if consensus_mid <= Decimal::ZERO {
-                    continue;
-                }
-
-                // Iron Rule 1: Dual-Anchor Consensus Gate — both reference exchanges must agree tightly!
-                let anchor_div_bps =
-                    (((*anc_a_mid - *anc_b_mid).abs() / consensus_mid) * dec!(10000)).round_dp(2);
-                if anchor_div_bps > cfg.max_anchor_divergence_bps {
-                    continue;
-                }
-
-                // Prefer Binance as primary hedge venue for deepest liquidity, else first anchor
-                let primary_anchor =
-                    if *anc_a_ex == ExchangeId::Binance || *anc_b_ex == ExchangeId::Binance {
-                        ExchangeId::Binance
-                    } else {
-                        *anc_a_ex
-                    };
-
-                // Case A: Downward Flash-Wick / Liquidity Vacuum on target_ex -> Buy Spot on target_ex + Short 1x Perp (or Spot) on primary_anchor
-                if let Some(buy_fill) = target_spot.vwap_buy_by_quote(cfg.target_notional_usd) {
-                    let base_qty = buy_fill.base_qty.round_dp(6);
-                    if base_qty > Decimal::ZERO {
-                        let (hedge_inst, hedge_fill_opt) = if cfg.hedge_with_anchor_perp {
-                            if let Some(perp_book) =
-                                store.get_book(primary_anchor, symbol, InstrumentType::Perp)
-                            {
-                                (InstrumentType::Perp, perp_book.vwap_sell_base(base_qty))
-                            } else if let Some(spot_book) =
-                                store.get_book(primary_anchor, symbol, InstrumentType::Spot)
-                            {
-                                (InstrumentType::Spot, spot_book.vwap_sell_base(base_qty))
-                            } else {
-                                (InstrumentType::Perp, None)
-                            }
-                        } else {
-                            let spot_fill = store
-                                .get_book(primary_anchor, symbol, InstrumentType::Spot)
-                                .and_then(|b| b.vwap_sell_base(base_qty));
-                            (InstrumentType::Spot, spot_fill)
-                        };
-
-                        if let Some(hedge_fill) = hedge_fill_opt {
-                            let gross_bps = (((hedge_fill.avg_price - buy_fill.avg_price)
-                                / buy_fill.avg_price)
-                                * dec!(10000))
-                            .round_dp(2);
-
-                            if gross_bps >= cfg.min_dislocation_bps
-                                && gross_bps <= cfg.max_dislocation_bps
-                            {
-                                let buy_fee_bps = exchanges.get(target_ex).taker_fee_bps;
-                                let hedge_fee_bps = match hedge_inst {
-                                    InstrumentType::Perp => {
-                                        exchanges.get(primary_anchor).perp_taker_fee_bps
-                                    }
-                                    InstrumentType::Spot => {
-                                        exchanges.get(primary_anchor).taker_fee_bps
-                                    }
-                                };
-                                let total_fees_bps = (buy_fee_bps + hedge_fee_bps).round_dp(2);
-                                let net_bps = (gross_bps - total_fees_bps - dec!(2.0)).round_dp(2);
-
-                                if net_bps > Decimal::ZERO {
-                                    let notional_usd =
-                                        store.quote_to_usd(symbol, buy_fill.quote_qty).round_dp(2);
-                                    let expected_profit_usd =
-                                        ((notional_usd * net_bps) / dec!(10000)).round_dp(4);
-
-                                    opportunities.push(ArbitrageOpportunity {
-                                        id: Uuid::new_v4(),
-                                        strategy: StrategyKind::Dislocation,
-                                        route_key: format!(
-                                            "dislocation:{}:buy-{}->hedge-{}",
-                                            symbol,
-                                            target_ex.as_str(),
-                                            primary_anchor.as_str()
-                                        ),
-                                        summary: format!(
-                                            "Wick Snipe {} Spot Buy on {} @ {:.4} (-{:.0} bps vs Dual-Anchor) + {:?} Sell Hedge on {} @ {:.4}",
-                                            symbol,
-                                            target_ex,
-                                            buy_fill.avg_price,
-                                            gross_bps,
-                                            hedge_inst,
-                                            primary_anchor,
-                                            hedge_fill.avg_price
-                                        ),
-                                        gross_edge_bps: gross_bps,
-                                        estimated_fees_bps: total_fees_bps,
-                                        net_edge_bps: net_bps,
-                                        notional_usd,
-                                        expected_profit_usd,
-                                        annualized_yield_pct: None,
-                                        legs: vec![
-                                            PlannedLeg {
-                                                leg_index: 0,
-                                                exchange: target_ex,
-                                                symbol: symbol.clone(),
-                                                instrument: InstrumentType::Spot,
-                                                side: Side::Buy,
-                                                expected_price: buy_fill.avg_price.round_dp(6),
-                                                quantity: base_qty,
-                                            },
-                                            PlannedLeg {
-                                                leg_index: 1,
-                                                exchange: primary_anchor,
-                                                symbol: symbol.clone(),
-                                                instrument: hedge_inst,
-                                                side: Side::Sell,
-                                                expected_price: hedge_fill.avg_price.round_dp(6),
-                                                quantity: base_qty,
-                                            },
-                                        ],
-                                        detected_at_ms: now_ms,
-                                    });
-                                }
-                            }
-                        }
+                for anchor_idx in 0..venue_books.len() {
+                    if anchor_idx == target_idx {
+                        continue;
                     }
-                }
-
-                // Case B: Upward Squeeze / Stale High Bid on target_ex -> Sell existing Spot on target_ex + Buy on primary_anchor
-                if let Some((base_asset, _)) = split_symbol(symbol) {
-                    let approx_qty = (cfg.target_notional_usd / consensus_mid).round_dp(6);
-                    let has_inv = portfolio
-                        .map(|p| p.spot_balance(target_ex, base_asset) >= approx_qty)
-                        .unwrap_or(true);
-
-                    if has_inv && approx_qty > Decimal::ZERO {
-                        if let Some(sell_fill) = target_spot.vwap_sell_base(approx_qty) {
-                            if let Some(anchor_spot) =
-                                store.get_book(primary_anchor, symbol, InstrumentType::Spot)
-                            {
-                                if let Some(buy_back) = anchor_spot.vwap_buy_base(approx_qty) {
-                                    let gross_bps = (((sell_fill.avg_price - buy_back.avg_price)
-                                        / buy_back.avg_price)
-                                        * dec!(10000))
-                                    .round_dp(2);
-
-                                    if gross_bps >= cfg.min_dislocation_bps
-                                        && gross_bps <= cfg.max_dislocation_bps
-                                    {
-                                        let fees_bps = (exchanges.get(target_ex).taker_fee_bps
-                                            + exchanges.get(primary_anchor).taker_fee_bps)
-                                            .round_dp(2);
-                                        let net_bps =
-                                            (gross_bps - fees_bps - dec!(2.0)).round_dp(2);
-
-                                        if net_bps > Decimal::ZERO {
-                                            let notional_usd = store
-                                                .quote_to_usd(symbol, buy_back.quote_qty)
-                                                .round_dp(2);
-                                            let expected_profit_usd = ((notional_usd * net_bps)
-                                                / dec!(10000))
-                                            .round_dp(4);
-
-                                            opportunities.push(ArbitrageOpportunity {
-                                                id: Uuid::new_v4(),
-                                                strategy: StrategyKind::Dislocation,
-                                                route_key: format!(
-                                                    "dislocation:{}:buy-{}->sell-{}",
-                                                    symbol,
-                                                    primary_anchor.as_str(),
-                                                    target_ex.as_str()
-                                                ),
-                                                summary: format!(
-                                                    "Spike Snipe {} Spot Sell on {} @ {:.4} (+{:.0} bps vs Dual-Anchor) + Spot Buy Replenish on {} @ {:.4}",
-                                                    symbol,
-                                                    target_ex,
-                                                    sell_fill.avg_price,
-                                                    gross_bps,
-                                                    primary_anchor,
-                                                    buy_back.avg_price
-                                                ),
-                                                gross_edge_bps: gross_bps,
-                                                estimated_fees_bps: fees_bps,
-                                                net_edge_bps: net_bps,
-                                                notional_usd,
-                                                expected_profit_usd,
-                                                annualized_yield_pct: None,
-                                                legs: vec![
-                                                    PlannedLeg {
-                                                        leg_index: 0,
-                                                        exchange: primary_anchor,
-                                                        symbol: symbol.clone(),
-                                                        instrument: InstrumentType::Spot,
-                                                        side: Side::Buy,
-                                                        expected_price: buy_back
-                                                            .avg_price
-                                                            .round_dp(6),
-                                                        quantity: approx_qty,
-                                                    },
-                                                    PlannedLeg {
-                                                        leg_index: 1,
-                                                        exchange: target_ex,
-                                                        symbol: symbol.clone(),
-                                                        instrument: InstrumentType::Spot,
-                                                        side: Side::Sell,
-                                                        expected_price: sell_fill
-                                                            .avg_price
-                                                            .round_dp(6),
-                                                        quantity: approx_qty,
-                                                    },
-                                                ],
-                                                detected_at_ms: now_ms,
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    let Some(consensus_mid) = Self::resolve_anchor_consensus_mid(
+                        cfg,
+                        &venue_books,
+                        target_idx,
+                        anchor_idx,
+                    ) else {
+                        continue;
+                    };
+                    let ctx = DislocationEvalContext {
+                        cfg,
+                        symbol,
+                        target_ex: venue_books[target_idx].0,
+                        target_spot: &venue_books[target_idx].2,
+                        primary_anchor: venue_books[anchor_idx].0,
+                        consensus_mid,
+                        store,
+                        exchanges,
+                        portfolio,
+                        now_ms,
+                    };
+                    if let Some(opp) = Self::evaluate_downward_wick(&ctx) {
+                        opportunities.push(opp);
+                    }
+                    if let Some(opp) = Self::evaluate_upward_spike(&ctx) {
+                        opportunities.push(opp);
                     }
                 }
             }
         }
 
-        opportunities.sort_by_key(|o| std::cmp::Reverse(o.net_edge_bps));
+        opportunities.sort_by_key(|o| {
+            (
+                anchor_liquidity_rank(opportunity_anchor_exchange(o)),
+                std::cmp::Reverse(o.net_edge_bps),
+            )
+        });
         opportunities
     }
 }
