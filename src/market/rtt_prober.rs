@@ -30,31 +30,43 @@ impl ExchangeRttProber {
         let state = self.clone();
         tokio::spawn(async move {
             let targets = [
-                (ExchangeId::Binance, "stream.binance.com:9443"),
+                (ExchangeId::Binance, "data-stream.binance.vision:443"),
                 (ExchangeId::Okx, "ws.okx.com:8443"),
                 (ExchangeId::Bybit, "stream.bybit.com:443"),
                 (ExchangeId::Astralx, "ws.astralx.com:443"),
+                (ExchangeId::Hotcoin, "wss.hotcoinfin.com:443"),
             ];
             let mut ticker = tokio::time::interval(Duration::from_secs(20));
-            ticker.tick().await;
             loop {
                 tokio::select! {
                     _ = shutdown.changed() => break,
                     _ = ticker.tick() => {
-                        let mut updated = state.snapshot();
+                        let mut measured_list = Vec::with_capacity(targets.len());
                         for (ex, host_port) in targets {
                             let started = Instant::now();
-                            if let Ok(Ok(_stream)) = tokio::time::timeout(
-                                Duration::from_millis(800),
+                            match tokio::time::timeout(
+                                Duration::from_millis(900),
                                 TcpStream::connect(host_port),
                             ).await {
-                                let measured_ms = (started.elapsed().as_millis() as u64).max(1);
-                                if let Some(slot) = updated.iter_mut().find(|p| p.exchange == ex) {
-                                    slot.rtt_ms = measured_ms;
+                                Ok(Ok(_stream)) => {
+                                    let measured_ms = (started.elapsed().as_millis() as u64).max(1);
+                                    measured_list.push(VenueLatencyProbe {
+                                        exchange: ex,
+                                        rtt_ms: measured_ms,
+                                    });
+                                }
+                                _ => {
+                                    tracing::warn!(
+                                        exchange = %ex,
+                                        endpoint = host_port,
+                                        "执行节点到交易所网关 TCP 探测超时或失败"
+                                    );
                                 }
                             }
                         }
-                        *state.latest.write() = updated;
+                        if !measured_list.is_empty() {
+                            *state.latest.write() = measured_list;
+                        }
                     }
                 }
             }

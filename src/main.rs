@@ -58,10 +58,13 @@ pub struct WorkerCli {
     #[arg(long, default_value_t = 6)]
     pub astralx_rtt_ms: u64,
 
+    #[arg(long, default_value_t = 8)]
+    pub hotcoin_rtt_ms: u64,
+
     #[arg(long, default_value = "paper")]
     pub mode: String,
 
-    #[arg(long, default_value = "hybrid_auto")]
+    #[arg(long, default_value = "live")]
     pub feed: String,
 
     #[arg(short, long)]
@@ -83,10 +86,7 @@ async fn main() -> Result<()> {
         .compact()
         .init();
 
-    let base_cfg = match args.config {
-        Some(ref p) => SystemConfig::load(Some(p))?,
-        None => SystemConfig::default(),
-    };
+    let base_cfg = SystemConfig::load(args.config.as_deref())?;
     let cfg_mgr = ConfigManager::new_in_memory(base_cfg);
     cfg_mgr.update_with(false, |cfg| {
         cfg.cluster.node_role = NodeRole::StrategyShard;
@@ -105,6 +105,7 @@ async fn main() -> Result<()> {
     })?;
 
     let node = WorkerExecutionNode::new(cfg_mgr.clone());
+    node.observability.install_global_panic_hook();
     let cluster_secret = match env::var("ARB_CLUSTER_SECRET")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -143,6 +144,10 @@ async fn main() -> Result<()> {
         VenueLatencyProbe {
             exchange: ExchangeId::Astralx,
             rtt_ms: args.astralx_rtt_ms,
+        },
+        VenueLatencyProbe {
+            exchange: ExchangeId::Hotcoin,
+            rtt_ms: args.hotcoin_rtt_ms,
         },
     ]);
 

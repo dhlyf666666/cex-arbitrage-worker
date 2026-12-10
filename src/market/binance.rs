@@ -186,7 +186,22 @@ pub async fn run_binance_perp_feed(
         streams.push(format!("{}@depth5@100ms", ex_sym));
         streams.push(format!("{}@markPrice@1s", ex_sym));
     }
+    streams.push("!markPrice@arr@1s".to_string());
     let url = build_combined_url(&cfg.perp_ws_url, &streams);
+
+    let rest_url = cfg.perp_rest_url.clone();
+    let rest_syms = perp_symbols.clone();
+    let rest_store = store.clone();
+    let mut rest_shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        poll_worker_binance_funding_fallback(
+            &rest_url,
+            &rest_syms,
+            &rest_store,
+            &mut rest_shutdown,
+        )
+        .await;
+    });
 
     let mut backoff_secs = 3u64;
     loop {
@@ -257,27 +272,8 @@ async fn connect_binance_perp_once(
                                         }
                                     }
                                 }
-                            } else if wrapper.stream.contains("@markPrice") {
-                                if let Ok(mp) = serde_json::from_value::<FuturesMarkPricePayload>(wrapper.data) {
-                                    if let Some(symbol) = normalize_exchange_symbol(&mp.symbol, symbols) {
-                                        if let (Ok(rate), Ok(mark), Ok(index)) = (
-                                            Decimal::from_str(&mp.funding_rate),
-                                            Decimal::from_str(&mp.mark_price),
-                                            Decimal::from_str(&mp.index_price),
-                                        ) {
-                                            store.update_funding(FundingRateTick {
-                                                exchange: ExchangeId::Binance,
-                                                symbol,
-                                                funding_rate: rate,
-                                                mark_price: mark,
-                                                index_price: index,
-                                                next_funding_time_ms: mp.next_funding_time,
-                                                timestamp_ms: Utc::now().timestamp_millis(),
-                                                source: FeedSource::LiveWs,
-                                            });
-                                        }
-                                    }
-                                }
+                            } else if wrapper.stream.contains("markPrice") {
+                                ingest_worker_binance_mark_price(wrapper.data, symbols, store);
                             }
                         }
                     }
@@ -286,6 +282,118 @@ async fn connect_binance_perp_once(
                     }
                     Message::Close(_) => anyhow::bail!("Binance Perp WS server sent close"),
                     _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// 解析 Binance 永续合约单对象或全市场数组格式的标记价格与资金费率。
+fn ingest_worker_binance_mark_price(
+    data: serde_json::Value,
+    symbols: &[String],
+    store: &MarketStore,
+) {
+    let items: Vec<FuturesMarkPricePayload> = if data.is_array() {
+        serde_json::from_value(data).unwrap_or_default()
+    } else {
+        serde_json::from_value::<FuturesMarkPricePayload>(data)
+            .map(|x| vec![x])
+            .unwrap_or_default()
+    };
+    let now_ms = Utc::now().timestamp_millis();
+    for mp in items {
+        let Some(symbol) = normalize_exchange_symbol(&mp.symbol, symbols) else {
+            continue;
+        };
+        if let (Ok(rate), Ok(mark), Ok(index)) = (
+            Decimal::from_str(&mp.funding_rate),
+            Decimal::from_str(&mp.mark_price),
+            Decimal::from_str(&mp.index_price),
+        ) {
+            store.update_funding(FundingRateTick {
+                exchange: ExchangeId::Binance,
+                symbol,
+                funding_rate: rate,
+                mark_price: mark,
+                index_price: index,
+                next_funding_time_ms: mp.next_funding_time,
+                timestamp_ms: now_ms,
+                source: FeedSource::LiveWs,
+            });
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkerPremiumIndexItem {
+    symbol: String,
+    #[serde(rename = "markPrice")]
+    mark_price: String,
+    #[serde(rename = "indexPrice")]
+    index_price: String,
+    #[serde(rename = "lastFundingRate")]
+    last_funding_rate: String,
+    #[serde(rename = "nextFundingTime", default)]
+    next_funding_time: i64,
+}
+
+/// 定时核验并通过 `/fapi/v1/premiumIndex` 补齐 Binance 永续合约实时资金费率。
+async fn poll_worker_binance_funding_fallback(
+    perp_rest_url: &str,
+    symbols: &[String],
+    store: &MarketStore,
+    shutdown: &mut watch::Receiver<bool>,
+) {
+    if symbols.is_empty() {
+        return;
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(4))
+        .build()
+        .unwrap_or_default();
+    let url = format!(
+        "{}/fapi/v1/premiumIndex",
+        perp_rest_url.trim_end_matches('/')
+    );
+    let mut ticker = tokio::time::interval(Duration::from_secs(20));
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            _ = ticker.tick() => {
+                let needs_sync = symbols
+                    .iter()
+                    .any(|s| !store.has_fresh_live_funding(ExchangeId::Binance, s, 18_000));
+                if !needs_sync {
+                    continue;
+                }
+                if let Ok(resp) = client.get(&url).send().await {
+                    if resp.status().is_success() {
+                        if let Ok(items) = resp.json::<Vec<WorkerPremiumIndexItem>>().await {
+                            let now_ms = Utc::now().timestamp_millis();
+                            for item in items {
+                                let Some(sym) = normalize_exchange_symbol(&item.symbol, symbols) else {
+                                    continue;
+                                };
+                                if let (Ok(rate), Ok(mark), Ok(index)) = (
+                                    Decimal::from_str(&item.last_funding_rate),
+                                    Decimal::from_str(&item.mark_price),
+                                    Decimal::from_str(&item.index_price),
+                                ) {
+                                    store.update_funding(FundingRateTick {
+                                        exchange: ExchangeId::Binance,
+                                        symbol: sym,
+                                        funding_rate: rate,
+                                        mark_price: mark,
+                                        index_price: index,
+                                        next_funding_time_ms: item.next_funding_time,
+                                        timestamp_ms: now_ms,
+                                        source: FeedSource::LiveWs,
+                                    });
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

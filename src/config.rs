@@ -87,6 +87,19 @@ fn default_astralx_endpoint() -> ExchangeEndpointConfig {
     }
 }
 
+fn default_hotcoin_endpoint() -> ExchangeEndpointConfig {
+    ExchangeEndpointConfig {
+        enabled: true,
+        spot_ws_url: "wss://wss.hotcoinfin.com/trade/multiple".to_string(),
+        perp_ws_url: "wss://wss-ct.hotcoin.fit".to_string(),
+        spot_rest_url: "https://api.hotcoinfin.com".to_string(),
+        perp_rest_url: "https://api-ct.hotcoin.fit".to_string(),
+        maker_fee_bps: dec!(10.0),
+        taker_fee_bps: dec!(20.0),
+        perp_taker_fee_bps: dec!(6.0),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExchangesConfig {
     pub binance: ExchangeEndpointConfig,
@@ -94,6 +107,8 @@ pub struct ExchangesConfig {
     pub bybit: ExchangeEndpointConfig,
     #[serde(default = "default_astralx_endpoint")]
     pub astralx: ExchangeEndpointConfig,
+    #[serde(default = "default_hotcoin_endpoint")]
+    pub hotcoin: ExchangeEndpointConfig,
 }
 
 impl ExchangesConfig {
@@ -103,11 +118,12 @@ impl ExchangesConfig {
             ExchangeId::Okx => &self.okx,
             ExchangeId::Bybit => &self.bybit,
             ExchangeId::Astralx => &self.astralx,
+            ExchangeId::Hotcoin => &self.hotcoin,
         }
     }
 
     pub fn enabled_exchanges(&self) -> Vec<ExchangeId> {
-        let mut out = Vec::with_capacity(4);
+        let mut out = Vec::with_capacity(5);
         if self.binance.enabled {
             out.push(ExchangeId::Binance);
         }
@@ -119,6 +135,9 @@ impl ExchangesConfig {
         }
         if self.astralx.enabled {
             out.push(ExchangeId::Astralx);
+        }
+        if self.hotcoin.enabled {
+            out.push(ExchangeId::Hotcoin);
         }
         out
     }
@@ -304,6 +323,26 @@ pub struct PaperConfig {
 }
 
 impl PaperConfig {
+    /// 返回全零初始模拟盘资金配置，确保生产节点未分配实盘额度前不持有任何虚拟资金。
+    pub fn zero() -> Self {
+        Self {
+            initial_usdt: Decimal::ZERO,
+            initial_btc: Decimal::ZERO,
+            initial_eth: Decimal::ZERO,
+            initial_sol: Decimal::ZERO,
+        }
+    }
+
+    /// 返回离线单元测试专用的沙盒模拟资金配置。
+    pub fn sandbox_default() -> Self {
+        Self {
+            initial_usdt: dec!(50000),
+            initial_btc: dec!(0.50),
+            initial_eth: dec!(8.0),
+            initial_sol: dec!(120.0),
+        }
+    }
+
     pub fn initial_balances(&self) -> HashMap<String, Decimal> {
         let mut map = HashMap::new();
         map.insert("USDT".to_string(), self.initial_usdt);
@@ -322,6 +361,15 @@ impl Default for SystemConfig {
 }
 
 impl SystemConfig {
+    /// 构建离线单元测试专用的沙盒配置实例。
+    pub fn paper_sandbox_default() -> Self {
+        Self {
+            feed_mode: FeedMode::HybridAuto,
+            paper: PaperConfig::sandbox_default(),
+            ..Self::default()
+        }
+    }
+
     pub fn load(config_path: Option<&Path>) -> Result<Self> {
         let _ = dotenvy::dotenv();
 
@@ -370,6 +418,16 @@ impl SystemConfig {
         if let Ok(port_str) = env::var("ARB_SERVER_PORT") {
             if let Ok(port) = port_str.parse::<u16>() {
                 cfg.server.port = port;
+            }
+        }
+
+        if let Ok(clean_prod) = env::var("ARB_CLEAN_PRODUCTION") {
+            if matches!(
+                clean_prod.trim().to_lowercase().as_str(),
+                "true" | "1" | "yes"
+            ) {
+                cfg.feed_mode = FeedMode::Live;
+                cfg.paper = PaperConfig::zero();
             }
         }
 

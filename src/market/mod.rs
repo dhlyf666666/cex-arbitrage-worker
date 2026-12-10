@@ -1,6 +1,7 @@
 pub mod astralx;
 pub mod binance;
 pub mod bybit;
+pub mod hotcoin;
 pub mod okx;
 pub mod rtt_prober;
 pub mod simulator;
@@ -103,10 +104,29 @@ fn launch_native_ws_generation(
         if !perp_symbols.is_empty() {
             handles.push(tokio::spawn(astralx::run_astralx_feed(
                 config.exchanges.astralx.clone(),
-                perp_symbols,
+                perp_symbols.clone(),
                 InstrumentType::Perp,
                 store.clone(),
                 vault.cloned(),
+                gen_shutdown.clone(),
+            )));
+        }
+    }
+
+    if config.exchanges.hotcoin.enabled {
+        handles.push(tokio::spawn(hotcoin::run_hotcoin_feed(
+            config.exchanges.hotcoin.clone(),
+            config.symbols.clone(),
+            InstrumentType::Spot,
+            store.clone(),
+            gen_shutdown.clone(),
+        )));
+        if !perp_symbols.is_empty() {
+            handles.push(tokio::spawn(hotcoin::run_hotcoin_feed(
+                config.exchanges.hotcoin.clone(),
+                perp_symbols,
+                InstrumentType::Perp,
+                store.clone(),
                 gen_shutdown.clone(),
             )));
         }

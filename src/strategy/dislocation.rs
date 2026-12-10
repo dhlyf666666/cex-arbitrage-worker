@@ -16,6 +16,8 @@ use crate::types::{
 /// 支持两种运行拓扑：
 /// 1. 1 主 1 从（仅开启主交易所与套利目标所 2 家交易所时），直接以主交易所盘口价格作为公允基准检测脱离并瞬间对冲；
 /// 2. 多所环境（>= 3 家交易所均有实时盘口时），校验主交易所与至少一家独立参考所价差 `<= max_anchor_divergence_bps`，防止全市场无序暴跌误判。
+const MAX_STRATEGY_BOOK_STALENESS_MS: i64 = 12_000;
+
 pub struct DislocationWickSniperStrategy {
     static_cfg: Option<DislocationStrategyConfig>,
 }
@@ -95,7 +97,9 @@ impl DislocationWickSniperStrategy {
 
     /// 检测目标从盘向下插针机会：在目标从盘买入低价现货，同时在主交易所卖出永续合约（或现货）锁定净敞口。
     fn evaluate_downward_wick(ctx: &DislocationEvalContext<'_>) -> Option<ArbitrageOpportunity> {
-        let buy_fill = ctx.target_spot.vwap_buy_by_quote(ctx.cfg.target_notional_usd)?;
+        let buy_fill = ctx
+            .target_spot
+            .vwap_buy_by_quote(ctx.cfg.target_notional_usd)?;
         let base_qty = buy_fill.base_qty.round_dp(6);
         if base_qty <= Decimal::ZERO || buy_fill.avg_price <= Decimal::ZERO {
             return None;
@@ -120,7 +124,10 @@ impl DislocationWickSniperStrategy {
             return None;
         }
 
-        let notional_usd = ctx.store.quote_to_usd(ctx.symbol, buy_fill.quote_qty).round_dp(2);
+        let notional_usd = ctx
+            .store
+            .quote_to_usd(ctx.symbol, buy_fill.quote_qty)
+            .round_dp(2);
         let expected_profit_usd = ((notional_usd * net_bps) / dec!(10000)).round_dp(4);
 
         Some(ArbitrageOpportunity {
@@ -182,14 +189,21 @@ impl DislocationWickSniperStrategy {
                 ctx.store
                     .get_book(ctx.primary_anchor, ctx.symbol, InstrumentType::Perp)
             {
-                if let Some(fill) = perp_book.vwap_sell_base(base_qty) {
-                    return Some((InstrumentType::Perp, fill));
+                if ctx.now_ms.saturating_sub(perp_book.timestamp_ms)
+                    <= MAX_STRATEGY_BOOK_STALENESS_MS
+                {
+                    if let Some(fill) = perp_book.vwap_sell_base(base_qty) {
+                        return Some((InstrumentType::Perp, fill));
+                    }
                 }
             }
         }
         let spot_book = ctx
             .store
             .get_book(ctx.primary_anchor, ctx.symbol, InstrumentType::Spot)?;
+        if ctx.now_ms.saturating_sub(spot_book.timestamp_ms) > MAX_STRATEGY_BOOK_STALENESS_MS {
+            return None;
+        }
         spot_book
             .vwap_sell_base(base_qty)
             .map(|fill| (InstrumentType::Spot, fill))
@@ -208,9 +222,12 @@ impl DislocationWickSniperStrategy {
         }
 
         let sell_fill = ctx.target_spot.vwap_sell_base(approx_qty)?;
-        let anchor_spot = ctx
-            .store
-            .get_book(ctx.primary_anchor, ctx.symbol, InstrumentType::Spot)?;
+        let anchor_spot =
+            ctx.store
+                .get_book(ctx.primary_anchor, ctx.symbol, InstrumentType::Spot)?;
+        if ctx.now_ms.saturating_sub(anchor_spot.timestamp_ms) > MAX_STRATEGY_BOOK_STALENESS_MS {
+            return None;
+        }
         let buy_back = anchor_spot.vwap_buy_base(approx_qty)?;
         if buy_back.avg_price <= Decimal::ZERO {
             return None;
@@ -231,7 +248,10 @@ impl DislocationWickSniperStrategy {
             return None;
         }
 
-        let notional_usd = ctx.store.quote_to_usd(ctx.symbol, buy_back.quote_qty).round_dp(2);
+        let notional_usd = ctx
+            .store
+            .quote_to_usd(ctx.symbol, buy_back.quote_qty)
+            .round_dp(2);
         let expected_profit_usd = ((notional_usd * net_bps) / dec!(10000)).round_dp(4);
 
         Some(ArbitrageOpportunity {
@@ -304,6 +324,9 @@ impl DislocationWickSniperStrategy {
             let mut venue_books = Vec::with_capacity(enabled_venues.len());
             for &ex in &enabled_venues {
                 if let Some(book) = store.get_book(ex, symbol, InstrumentType::Spot) {
+                    if now_ms.saturating_sub(book.timestamp_ms) > MAX_STRATEGY_BOOK_STALENESS_MS {
+                        continue;
+                    }
                     if let Some(mid) = book.mid_price() {
                         venue_books.push((ex, mid, book));
                     }

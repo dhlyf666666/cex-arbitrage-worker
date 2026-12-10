@@ -11,6 +11,8 @@ use crate::types::{
     ArbitrageOpportunity, ExchangeId, InstrumentType, PlannedLeg, Side, StrategyKind,
 };
 
+const MAX_STRATEGY_BOOK_STALENESS_MS: i64 = 12_000;
+
 #[derive(Default)]
 pub struct TriangularArbitrageStrategy {
     override_cfg: Option<TriangularStrategyConfig>,
@@ -40,6 +42,12 @@ impl TriangularArbitrageStrategy {
         let book1 = store.get_book(ex, &cycle.leg1_symbol, InstrumentType::Spot)?;
         let book2 = store.get_book(ex, &cycle.leg2_symbol, InstrumentType::Spot)?;
         let book3 = store.get_book(ex, &cycle.leg3_symbol, InstrumentType::Spot)?;
+        if now_ms.saturating_sub(book1.timestamp_ms) > MAX_STRATEGY_BOOK_STALENESS_MS
+            || now_ms.saturating_sub(book2.timestamp_ms) > MAX_STRATEGY_BOOK_STALENESS_MS
+            || now_ms.saturating_sub(book3.timestamp_ms) > MAX_STRATEGY_BOOK_STALENESS_MS
+        {
+            return None;
+        }
 
         let fill1 = book1.vwap_buy_by_quote(q0)?;
         let net_a = fill1.base_qty * (dec!(1) - fee_rate);
@@ -129,6 +137,12 @@ impl TriangularArbitrageStrategy {
         let book1 = store.get_book(ex, &cycle.leg1_symbol, InstrumentType::Spot)?;
         let book2 = store.get_book(ex, &cycle.leg2_symbol, InstrumentType::Spot)?;
         let book3 = store.get_book(ex, &cycle.leg3_symbol, InstrumentType::Spot)?;
+        if now_ms.saturating_sub(book1.timestamp_ms) > MAX_STRATEGY_BOOK_STALENESS_MS
+            || now_ms.saturating_sub(book2.timestamp_ms) > MAX_STRATEGY_BOOK_STALENESS_MS
+            || now_ms.saturating_sub(book3.timestamp_ms) > MAX_STRATEGY_BOOK_STALENESS_MS
+        {
+            return None;
+        }
 
         let fill1 = book3.vwap_buy_by_quote(q0)?;
         let net_b = fill1.base_qty * (dec!(1) - fee_rate);

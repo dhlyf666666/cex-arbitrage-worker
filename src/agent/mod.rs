@@ -43,6 +43,7 @@ pub fn spawn_worker_control_agent(
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     node.set_paused(true);
+    node.set_leased_instances(Vec::new());
 
     tokio::spawn(async move {
         let client = reqwest::Client::builder()
@@ -138,6 +139,7 @@ pub fn spawn_worker_control_agent(
                                         );
                                         node.fencer.fence_immediately();
                                         node.set_paused(true);
+                                        node.set_leased_instances(Vec::new());
                                         node.outbox.clear_flushed();
                                         registered = false;
                                     }
@@ -189,6 +191,7 @@ pub fn spawn_worker_control_agent(
                                         );
                                     }
                                     node.set_paused(true);
+                                    node.set_leased_instances(Vec::new());
                                 }
                             }
                         }
@@ -298,6 +301,9 @@ pub fn apply_control_plane_sync(node: &WorkerExecutionNode, sync: &WorkerCommand
             if rt.astralx_spot_taker_bps > rust_decimal::Decimal::ZERO {
                 cfg.exchanges.astralx.taker_fee_bps = rt.astralx_spot_taker_bps;
             }
+            if rt.hotcoin_spot_taker_bps > rust_decimal::Decimal::ZERO {
+                cfg.exchanges.hotcoin.taker_fee_bps = rt.hotcoin_spot_taker_bps;
+            }
         } else {
             if let Some(sp) = leased_spatial_spread_override {
                 cfg.strategies.spatial.min_net_spread_bps = sp;
@@ -327,6 +333,8 @@ pub fn apply_control_plane_sync(node: &WorkerExecutionNode, sync: &WorkerCommand
             || rt.bybit_secret.is_some()
             || rt.astralx_key.is_some()
             || rt.astralx_secret.is_some()
+            || rt.hotcoin_key.is_some()
+            || rt.hotcoin_secret.is_some()
         {
             node.credential_vault
                 .update(crate::execution::live::UpdateCredentialsPayload {
@@ -339,6 +347,8 @@ pub fn apply_control_plane_sync(node: &WorkerExecutionNode, sync: &WorkerCommand
                     bybit_secret: rt.bybit_secret,
                     astralx_key: rt.astralx_key,
                     astralx_secret: rt.astralx_secret,
+                    hotcoin_key: rt.hotcoin_key,
+                    hotcoin_secret: rt.hotcoin_secret,
                     clear_exchange: None,
                 });
         }

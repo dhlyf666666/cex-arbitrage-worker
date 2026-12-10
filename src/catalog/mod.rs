@@ -89,6 +89,8 @@ pub struct ChainNetworkRoute {
     pub bybit_open: bool,
     #[serde(default = "default_chain_open")]
     pub astralx_open: bool,
+    #[serde(default = "default_chain_open")]
+    pub hotcoin_open: bool,
     pub withdraw_fee_asset: Decimal,
     pub withdraw_fee_usd: Decimal,
     pub confirmations: u32,
@@ -102,6 +104,7 @@ impl ChainNetworkRoute {
             ExchangeId::Okx => self.okx_open,
             ExchangeId::Bybit => self.bybit_open,
             ExchangeId::Astralx => self.astralx_open,
+            ExchangeId::Hotcoin => self.hotcoin_open,
         }
     }
 }
@@ -353,7 +356,7 @@ impl InstrumentCatalog {
                                 8
                             },
                         ),
-                        ExchangeId::Astralx => (dec!(1), astralx_ct, 8),
+                        ExchangeId::Astralx | ExchangeId::Hotcoin => (dec!(1), astralx_ct, 8),
                     };
                     map.insert(
                         (ex, sym.to_string(), InstrumentType::Perp),
@@ -390,6 +393,7 @@ impl InstrumentCatalog {
                 okx_open: true,
                 bybit_open: true,
                 astralx_open: true,
+                hotcoin_open: true,
                 withdraw_fee_asset: dec!(0.10),
                 withdraw_fee_usd: dec!(0.10),
                 confirmations: 12,
@@ -402,6 +406,7 @@ impl InstrumentCatalog {
                 okx_open: true,
                 bybit_open: true,
                 astralx_open: true,
+                hotcoin_open: true,
                 withdraw_fee_asset: dec!(1.00),
                 withdraw_fee_usd: dec!(1.00),
                 confirmations: 20,
@@ -414,6 +419,7 @@ impl InstrumentCatalog {
                 okx_open: true,
                 bybit_open: false, // Example realistic chain maintenance on one venue!
                 astralx_open: true,
+                hotcoin_open: true,
                 withdraw_fee_asset: dec!(0.20),
                 withdraw_fee_usd: dec!(0.20),
                 confirmations: 32,
@@ -426,6 +432,7 @@ impl InstrumentCatalog {
                 okx_open: true,
                 bybit_open: true,
                 astralx_open: true,
+                hotcoin_open: true,
                 withdraw_fee_asset: dec!(0.0001),
                 withdraw_fee_usd: dec!(0.26),
                 confirmations: 12,
@@ -438,6 +445,7 @@ impl InstrumentCatalog {
                 okx_open: true,
                 bybit_open: true,
                 astralx_open: true,
+                hotcoin_open: true,
                 withdraw_fee_asset: dec!(0.0001),
                 withdraw_fee_usd: dec!(4.80),
                 confirmations: 2,
@@ -450,6 +458,7 @@ impl InstrumentCatalog {
                 okx_open: true,
                 bybit_open: true,
                 astralx_open: true,
+                hotcoin_open: true,
                 withdraw_fee_asset: dec!(0.008),
                 withdraw_fee_usd: dec!(0.50),
                 confirmations: 32,

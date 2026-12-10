@@ -117,6 +117,66 @@ fn astralx_perp_contract_multiplier(symbol: &str) -> Decimal {
     }
 }
 
+/// 按 Hotcoin SignatureVersion 2 规范执行 RFC 3986 UTF-8 URL 编码（保留 `- _ . ~`，十六进制字母强制大写如 `%3A`）。
+pub fn hotcoin_percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    for &b in input.as_bytes() {
+        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if unreserved {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{:02X}", b);
+        }
+    }
+    out
+}
+
+/// 计算 Hotcoin 官方 SignatureVersion 2 (`HmacSHA256` + `Base64`) 签名。
+pub fn sign_hotcoin_v2(
+    method: &str,
+    host: &str,
+    path: &str,
+    params: &BTreeMap<String, String>,
+    secret: &str,
+) -> (String, String) {
+    let canonical_query = params
+        .iter()
+        .filter(|(k, _)| k.as_str() != "Signature")
+        .map(|(k, v)| {
+            format!(
+                "{}={}",
+                hotcoin_percent_encode(k),
+                hotcoin_percent_encode(v)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    let pre_sign = format!(
+        "{}\n{}\n{}\n{}",
+        method.trim().to_uppercase(),
+        host.trim().to_lowercase(),
+        path.trim(),
+        canonical_query
+    );
+    let mut mac =
+        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts arbitrary key size");
+    mac.update(pre_sign.as_bytes());
+    let sig_b64 = BASE64_STD.encode(mac.finalize().into_bytes());
+    (canonical_query, sig_b64)
+}
+
+fn extract_host_from_base_url(base_url: &str, fallback_host: &str) -> String {
+    url::Url::parse(base_url)
+        .ok()
+        .and_then(|u| match (u.host_str(), u.port()) {
+            (Some(h), Some(p)) => Some(format!("{}:{}", h.to_lowercase(), p)),
+            (Some(h), None) => Some(h.to_lowercase()),
+            _ => None,
+        })
+        .unwrap_or_else(|| fallback_host.to_string())
+}
+
 fn mask_secret(opt: &Option<String>) -> String {
     let Some(s) = opt else {
         return String::new();
@@ -142,6 +202,8 @@ pub struct ExchangeCredentials {
     pub bybit_secret: Option<String>,
     pub astralx_key: Option<String>,
     pub astralx_secret: Option<String>,
+    pub hotcoin_key: Option<String>,
+    pub hotcoin_secret: Option<String>,
 }
 
 impl ExchangeCredentials {
@@ -162,6 +224,8 @@ impl ExchangeCredentials {
             bybit_secret: non_empty("BYBIT_API_SECRET"),
             astralx_key: non_empty("ASTRALX_API_KEY"),
             astralx_secret: non_empty("ASTRALX_API_SECRET"),
+            hotcoin_key: non_empty("HOTCOIN_API_KEY"),
+            hotcoin_secret: non_empty("HOTCOIN_API_SECRET"),
         }
     }
 }
@@ -178,6 +242,10 @@ pub struct CredentialsStatusSnapshot {
     pub astralx_configured: bool,
     #[serde(default)]
     pub astralx_key_masked: String,
+    #[serde(default)]
+    pub hotcoin_configured: bool,
+    #[serde(default)]
+    pub hotcoin_key_masked: String,
     pub any_live_ready: bool,
 }
 
@@ -194,6 +262,10 @@ pub struct UpdateCredentialsPayload {
     pub astralx_key: Option<String>,
     #[serde(default)]
     pub astralx_secret: Option<String>,
+    #[serde(default)]
+    pub hotcoin_key: Option<String>,
+    #[serde(default)]
+    pub hotcoin_secret: Option<String>,
     #[serde(default)]
     pub clear_exchange: Option<ExchangeId>,
 }
@@ -226,6 +298,7 @@ impl CredentialVault {
         let okx_ok = g.okx_key.is_some() && g.okx_secret.is_some() && g.okx_passphrase.is_some();
         let byb_ok = g.bybit_key.is_some() && g.bybit_secret.is_some();
         let ast_ok = g.astralx_key.is_some() && g.astralx_secret.is_some();
+        let hot_ok = g.hotcoin_key.is_some() && g.hotcoin_secret.is_some();
         CredentialsStatusSnapshot {
             binance_configured: bin_ok,
             binance_key_masked: mask_secret(&g.binance_key),
@@ -235,7 +308,9 @@ impl CredentialVault {
             bybit_key_masked: mask_secret(&g.bybit_key),
             astralx_configured: ast_ok,
             astralx_key_masked: mask_secret(&g.astralx_key),
-            any_live_ready: bin_ok || okx_ok || byb_ok || ast_ok,
+            hotcoin_configured: hot_ok,
+            hotcoin_key_masked: mask_secret(&g.hotcoin_key),
+            any_live_ready: bin_ok || okx_ok || byb_ok || ast_ok || hot_ok,
         }
     }
 
@@ -259,6 +334,10 @@ impl CredentialVault {
                 ExchangeId::Astralx => {
                     g.astralx_key = None;
                     g.astralx_secret = None;
+                }
+                ExchangeId::Hotcoin => {
+                    g.hotcoin_key = None;
+                    g.hotcoin_secret = None;
                 }
             }
         }
@@ -290,6 +369,12 @@ impl CredentialVault {
         }
         if let Some(v) = clean(payload.astralx_secret) {
             g.astralx_secret = Some(v);
+        }
+        if let Some(v) = clean(payload.hotcoin_key) {
+            g.hotcoin_key = Some(v);
+        }
+        if let Some(v) = clean(payload.hotcoin_secret) {
+            g.hotcoin_secret = Some(v);
         }
     }
 }
@@ -692,6 +777,189 @@ impl LiveRestExecutor {
             }
         }
     }
+
+    /// 按 Hotcoin 官方 REST V1 现货与永续合约规范执行签名下单。
+    async fn place_hotcoin(&self, req: &OrderRequest) -> Result<(String, Decimal, Decimal)> {
+        let creds = self.vault.get();
+        let api_key = creds
+            .hotcoin_key
+            .as_deref()
+            .context("missing HOTCOIN_API_KEY")?;
+        let secret = creds
+            .hotcoin_secret
+            .as_deref()
+            .context("missing HOTCOIN_API_SECRET")?;
+        let sys_cfg = self.config_mgr.get();
+        let cfg = &sys_cfg.exchanges.hotcoin;
+        let ts_iso = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+
+        match req.instrument {
+            InstrumentType::Spot => {
+                self.place_hotcoin_spot(req, cfg.spot_rest_url.as_str(), api_key, secret, &ts_iso)
+                    .await
+            }
+            InstrumentType::Perp => {
+                self.place_hotcoin_perp(req, cfg.perp_rest_url.as_str(), api_key, secret, &ts_iso)
+                    .await
+            }
+        }
+    }
+
+    async fn place_hotcoin_spot(
+        &self,
+        req: &OrderRequest,
+        base_url: &str,
+        api_key: &str,
+        secret: &str,
+        ts_iso: &str,
+    ) -> Result<(String, Decimal, Decimal)> {
+        let symbol = to_exchange_symbol(ExchangeId::Hotcoin, &req.symbol, InstrumentType::Spot);
+        let trade_px = req
+            .limit_price
+            .filter(|p| *p > Decimal::ZERO)
+            .or_else(|| {
+                self.store
+                    .get_book(ExchangeId::Hotcoin, &req.symbol, InstrumentType::Spot)
+                    .and_then(|b| match req.side {
+                        Side::Buy => b.best_ask().map(|l| l.price),
+                        Side::Sell => b.best_bid().map(|l| l.price),
+                    })
+            })
+            .unwrap_or(Decimal::ZERO);
+
+        let mut params = BTreeMap::new();
+        params.insert("AccessKeyId".to_string(), api_key.to_string());
+        params.insert("SignatureMethod".to_string(), "HmacSHA256".to_string());
+        params.insert("SignatureVersion".to_string(), "2".to_string());
+        params.insert("Timestamp".to_string(), ts_iso.to_string());
+        params.insert("symbol".to_string(), symbol);
+        params.insert(
+            "type".to_string(),
+            match req.side {
+                Side::Buy => "buy".to_string(),
+                Side::Sell => "sell".to_string(),
+            },
+        );
+        params.insert(
+            "tradeAmount".to_string(),
+            req.quantity.normalize().to_string(),
+        );
+        params.insert("tradePrice".to_string(), trade_px.normalize().to_string());
+        params.insert(
+            "clientOrderId".to_string(),
+            req.client_order_id.replace('-', ""),
+        );
+
+        let path = "/v1/order/place";
+        let host = extract_host_from_base_url(base_url, "api.hotcoinfin.com");
+        let (canonical_query, sig_b64) = sign_hotcoin_v2("POST", &host, path, &params, secret);
+        let url = format!(
+            "{}{}?{}&Signature={}",
+            base_url.trim_end_matches('/'),
+            path,
+            canonical_query,
+            hotcoin_percent_encode(&sig_b64)
+        );
+        let resp: Value = self
+            .client
+            .post(&url)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let code_ok = resp
+            .get("code")
+            .is_some_and(|c| c.as_i64() == Some(200) || c.as_str() == Some("200"));
+        if !code_ok {
+            anyhow::bail!("Hotcoin Spot order rejected: {}", resp);
+        }
+        let ord_id = extract_hotcoin_order_id(&resp, "ID", "orderId", "hotcoin-spot-live");
+        Ok((ord_id, req.quantity, trade_px))
+    }
+
+    async fn place_hotcoin_perp(
+        &self,
+        req: &OrderRequest,
+        base_url: &str,
+        api_key: &str,
+        secret: &str,
+        ts_iso: &str,
+    ) -> Result<(String, Decimal, Decimal)> {
+        let contract_code =
+            to_exchange_symbol(ExchangeId::Hotcoin, &req.symbol, InstrumentType::Perp);
+        let mult = astralx_perp_contract_multiplier(&req.symbol);
+        let contracts = (req.quantity / mult).floor().max(dec!(1));
+        let side = match (req.side, req.is_rollback) {
+            (Side::Buy, false) => "open_long",
+            (Side::Sell, false) => "open_short",
+            (Side::Buy, true) => "close_short",
+            (Side::Sell, true) => "close_long",
+        };
+        let (ord_type, px_str) = match req.limit_price.filter(|p| *p > Decimal::ZERO) {
+            Some(px) => ("10", px.normalize().to_string()),
+            None => ("11", "0".to_string()),
+        };
+
+        let path = format!("/api/v1/perpetual/products/{}/order", contract_code);
+        let host = extract_host_from_base_url(base_url, "api-ct.hotcoin.fit");
+        let mut auth_params = BTreeMap::new();
+        auth_params.insert("AccessKeyId".to_string(), api_key.to_string());
+        auth_params.insert("SignatureMethod".to_string(), "HmacSHA256".to_string());
+        auth_params.insert("SignatureVersion".to_string(), "2".to_string());
+        auth_params.insert("Timestamp".to_string(), ts_iso.to_string());
+        let (canonical_query, sig_b64) =
+            sign_hotcoin_v2("POST", &host, &path, &auth_params, secret);
+        let url = format!(
+            "{}{}?{}&Signature={}",
+            base_url.trim_end_matches('/'),
+            path,
+            canonical_query,
+            hotcoin_percent_encode(&sig_b64)
+        );
+        let body = json!({
+            "type": ord_type,
+            "side": side,
+            "price": px_str,
+            "amount": contracts.normalize().to_string(),
+            "ioc": 1,
+            "beMaker": 0,
+            "clientOid": req.client_order_id.replace('-', "")
+        });
+        let resp: Value = self
+            .client
+            .post(&url)
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let code_ok = resp.get("code").is_none_or(|c| {
+            matches!(c.as_i64(), Some(0 | 200)) || matches!(c.as_str(), Some("0" | "200"))
+        });
+        if !code_ok {
+            anyhow::bail!("Hotcoin Perp order rejected: {}", resp);
+        }
+        let ord_id = extract_hotcoin_order_id(&resp, "orderId", "id", "hotcoin-perp-live");
+        let filled_base_qty = (contracts * mult).normalize();
+        Ok((
+            ord_id,
+            filled_base_qty,
+            req.limit_price.unwrap_or(Decimal::ZERO),
+        ))
+    }
+}
+
+fn extract_hotcoin_order_id(resp: &Value, k1: &str, k2: &str, fallback: &str) -> String {
+    resp.get("data")
+        .and_then(|d| {
+            let v = d.get(k1).or_else(|| d.get(k2)).unwrap_or(d);
+            v.as_str()
+                .map(String::from)
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        })
+        .unwrap_or_else(|| fallback.to_string())
 }
 
 #[async_trait]
@@ -703,6 +971,7 @@ impl ExchangeExecutor for LiveRestExecutor {
             ExchangeId::Okx => self.place_okx(&req).await,
             ExchangeId::Bybit => self.place_bybit(&req).await,
             ExchangeId::Astralx => self.place_astralx(&req).await,
+            ExchangeId::Hotcoin => self.place_hotcoin(&req).await,
         };
 
         let sys_cfg = self.config_mgr.get();

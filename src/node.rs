@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -5,6 +6,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use parking_lot::{Mutex, RwLock};
 use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::info;
@@ -48,6 +50,7 @@ pub struct WorkerExecutionNode {
     pub cluster: ClusterRuntime,
     pub fencer: LeaseFencer,
     pub outbox: ResilientOutbox,
+    pub observability: crate::observability::WorkerObservability,
     leased_instances: Arc<RwLock<Option<Vec<StrategyAssignmentLease>>>>,
     paused: Arc<AtomicBool>,
     active_ws_streams: Arc<AtomicUsize>,
@@ -56,6 +59,7 @@ pub struct WorkerExecutionNode {
     fills_total: Arc<AtomicU64>,
     rollbacks_total: Arc<AtomicU64>,
     realized_pnl_usd: Arc<RwLock<Decimal>>,
+    signal_dedup: Arc<Mutex<HashMap<String, (i64, Decimal)>>>,
     shard_handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
@@ -132,6 +136,7 @@ impl WorkerExecutionNode {
             cluster,
             fencer: LeaseFencer::new(),
             outbox: ResilientOutbox::new(512),
+            observability: crate::observability::WorkerObservability::new(),
             leased_instances: Arc::new(RwLock::new(None)),
             paused: Arc::new(AtomicBool::new(false)),
             active_ws_streams: Arc::new(AtomicUsize::new(active_streams_init)),
@@ -140,6 +145,7 @@ impl WorkerExecutionNode {
             fills_total: Arc::new(AtomicU64::new(0)),
             rollbacks_total: Arc::new(AtomicU64::new(0)),
             realized_pnl_usd: Arc::new(RwLock::new(Decimal::ZERO)),
+            signal_dedup: Arc::new(Mutex::new(HashMap::new())),
             shard_handles: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -239,6 +245,22 @@ impl WorkerExecutionNode {
             opps.retain(|o| leases.iter().any(|l| l.matches_opportunity(o)));
         }
 
+        // 在分布式集群租约模式下，对同一路由窗口（1.5s）内无显著价差扩大（<0.5bps）的重复 Tick 信号去重，避免刷爆遥测队列
+        if active_leases_opt.is_some() {
+            let mut dedup = self.signal_dedup.lock();
+            opps.retain(|o| {
+                if let Some(&(prev_ms, prev_bps)) = dedup.get(&o.route_key) {
+                    if now_ms.saturating_sub(prev_ms) < 1_500
+                        && (o.net_edge_bps - prev_bps) < dec!(0.5)
+                    {
+                        return false;
+                    }
+                }
+                dedup.insert(o.route_key.clone(), (now_ms, o.net_edge_bps));
+                true
+            });
+        }
+
         if opps.is_empty() {
             return;
         }
@@ -246,6 +268,13 @@ impl WorkerExecutionNode {
         self.opportunities_detected
             .fetch_add(opps.len() as u64, Ordering::Relaxed);
         for opp in opps.iter().take(4) {
+            info!(
+                strategy = ?opp.strategy,
+                route = %opp.route_key,
+                net_edge_bps = %opp.net_edge_bps,
+                expected_profit_usd = %opp.expected_profit_usd,
+                "arb-worker 捕获到符合租约条件的实时套利信号"
+            );
             self.outbox.enqueue_opportunity(opp.clone());
         }
 
@@ -355,6 +384,7 @@ impl WorkerExecutionNode {
                 shards = node.cluster.shard_count(),
                 "arb-worker 4-Plane Sharded Execution Loop started (0.1µs O(1) Dirty-Symbol Router)"
             );
+            let mut pulse_ticks = 0u64;
             loop {
                 tokio::select! {
                     _ = shutdown.changed() => {
@@ -374,7 +404,13 @@ impl WorkerExecutionNode {
                                 node.ticks_processed.fetch_add(1, Ordering::Relaxed);
                                 node.cluster.route_dirty_symbol(&sym);
                             }
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                node.observability.record_broadcast_lag(skipped);
+                                tracing::warn!(
+                                    skipped_events = skipped,
+                                    "arb-worker 行情事件广播总线发生突发流量跳跃"
+                                );
+                            }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
                         while let Ok(ev) = rx.try_recv() {
@@ -386,10 +422,55 @@ impl WorkerExecutionNode {
                         }
                     }
                     _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                        pulse_ticks += 1;
                         let _ = node.position_mgr.mark_to_market(
                             &node.store,
                             node.config_mgr.get().strategies.funding.auto_exit_annualized_yield_pct,
                         );
+                        if pulse_ticks.is_multiple_of(30) {
+                            let leased_cnt = node
+                                .leased_instances
+                                .read()
+                                .as_ref()
+                                .map_or(0, Vec::len);
+                            let hp = node.observability.sample_host_perf();
+                            let c_snap = node.cluster.snapshot();
+                            let max_eval_us = c_snap
+                                .sandboxes
+                                .iter()
+                                .map(|s| s.max_eval_us)
+                                .max()
+                                .unwrap_or(0);
+                            let sla_breaches: u64 = c_snap
+                                .sandboxes
+                                .iter()
+                                .map(|s| s.sla_breaches_total)
+                                .sum();
+                            let sb_panics: u64 = c_snap
+                                .sandboxes
+                                .iter()
+                                .map(|s| s.panics_caught_total)
+                                .sum();
+                            info!(
+                                ticks_processed = node.processed_ticks_total(),
+                                live_books = node.store.all_books().len(),
+                                live_funding = node.store.all_funding().len(),
+                                leased_strategies = leased_cnt,
+                                opportunities_detected = node.opportunities_total(),
+                                fills_total = node.fills_total(),
+                                cpu_pct = hp.cpu_load_per_core_pct,
+                                mem_pct = hp.host_mem_used_pct,
+                                swap_mb = hp.host_swap_used_mb,
+                                rss_mb = hp.process_rss_mb,
+                                fds = hp.open_fds_count,
+                                max_eval_us = max_eval_us,
+                                sla_breaches = sla_breaches,
+                                panics = node.observability.runtime_panics_total() + sb_panics,
+                                lagged = node.observability.broadcast_lagged_total(),
+                                paused = node.is_paused(),
+                                "arb-worker 执行节点运行健康与性能脉冲"
+                            );
+                        }
                     }
                 }
             }
@@ -397,8 +478,35 @@ impl WorkerExecutionNode {
     }
 
     pub fn export_prometheus_metrics(&self, node_id: &str, region: &str) -> String {
+        let hp = self.observability.sample_host_perf();
+        let sb_panics: u64 = self
+            .cluster
+            .snapshot()
+            .sandboxes
+            .iter()
+            .map(|s| s.panics_caught_total)
+            .sum();
         format!(
-            "# TYPE arb_worker_shards gauge\n             arb_worker_shards{{node_id=\"{node_id}\",region=\"{region}\"}} {shards}\n             # TYPE arb_worker_lease_epoch gauge\n             arb_worker_lease_epoch{{node_id=\"{node_id}\"}} {epoch}\n             # TYPE arb_worker_ticks_processed_total counter\n             arb_worker_ticks_processed_total{{node_id=\"{node_id}\"}} {ticks}\n             # TYPE arb_worker_opportunities_total counter\n             arb_worker_opportunities_total{{node_id=\"{node_id}\"}} {opps}\n             # TYPE arb_worker_fills_total counter\n             arb_worker_fills_total{{node_id=\"{node_id}\"}} {fills}\n             # TYPE arb_worker_realized_pnl_usd gauge\n             arb_worker_realized_pnl_usd{{node_id=\"{node_id}\"}} {pnl}\n",
+            "# TYPE arb_worker_shards gauge\n\
+             arb_worker_shards{{node_id=\"{node_id}\",region=\"{region}\"}} {shards}\n\
+             # TYPE arb_worker_lease_epoch gauge\n\
+             arb_worker_lease_epoch{{node_id=\"{node_id}\"}} {epoch}\n\
+             # TYPE arb_worker_ticks_processed_total counter\n\
+             arb_worker_ticks_processed_total{{node_id=\"{node_id}\"}} {ticks}\n\
+             # TYPE arb_worker_opportunities_total counter\n\
+             arb_worker_opportunities_total{{node_id=\"{node_id}\"}} {opps}\n\
+             # TYPE arb_worker_fills_total counter\n\
+             arb_worker_fills_total{{node_id=\"{node_id}\"}} {fills}\n\
+             # TYPE arb_worker_realized_pnl_usd gauge\n\
+             arb_worker_realized_pnl_usd{{node_id=\"{node_id}\"}} {pnl}\n\
+             # TYPE arb_worker_process_rss_mb gauge\n\
+             arb_worker_process_rss_mb{{node_id=\"{node_id}\"}} {rss}\n\
+             # TYPE arb_worker_host_memory_used_pct gauge\n\
+             arb_worker_host_memory_used_pct{{node_id=\"{node_id}\"}} {mem_pct}\n\
+             # TYPE arb_worker_panics_total counter\n\
+             arb_worker_panics_total{{node_id=\"{node_id}\"}} {panics}\n\
+             # TYPE arb_worker_broadcast_lagged_total counter\n\
+             arb_worker_broadcast_lagged_total{{node_id=\"{node_id}\"}} {lagged}\n",
             node_id = node_id,
             region = region,
             shards = self.cluster.shard_count(),
@@ -407,6 +515,10 @@ impl WorkerExecutionNode {
             opps = self.opportunities_total(),
             fills = self.fills_total(),
             pnl = self.cumulative_pnl_usd(),
+            rss = hp.process_rss_mb,
+            mem_pct = hp.host_mem_used_pct,
+            panics = self.observability.runtime_panics_total() + sb_panics,
+            lagged = self.observability.broadcast_lagged_total(),
         )
     }
 }

@@ -98,7 +98,7 @@ fn test_split_brain_lease_fencer_autonomous_ttl_safe_hold() {
 
 #[tokio::test]
 async fn test_worker_execution_node_sharded_arbitrage_and_single_leg_rollback() {
-    let node = WorkerExecutionNode::from_system_config(SystemConfig::default());
+    let node = WorkerExecutionNode::from_system_config(SystemConfig::paper_sandbox_default());
     let now = Utc::now().timestamp_millis();
 
     node.store.update_book(make_book(
@@ -133,7 +133,7 @@ async fn test_worker_execution_node_sharded_arbitrage_and_single_leg_rollback() 
 
 #[tokio::test]
 async fn test_headless_worker_probe_router_exposes_only_health_and_metrics() {
-    let node = WorkerExecutionNode::from_system_config(SystemConfig::default());
+    let node = WorkerExecutionNode::from_system_config(SystemConfig::paper_sandbox_default());
     let app = build_worker_probe_router(WorkerHttpState {
         node_id: "worker-tokyo-01".to_string(),
         region: "ap-northeast-1".to_string(),
@@ -180,7 +180,7 @@ fn test_control_plane_runtime_config_credential_and_venue_isolation_hot_sync() {
         WorkerNodeStatus, WorkerRuntimeConfigSync,
     };
 
-    let node = WorkerExecutionNode::from_system_config(SystemConfig::default());
+    let node = WorkerExecutionNode::from_system_config(SystemConfig::paper_sandbox_default());
     let sync = WorkerCommandSyncResponse {
         ok: true,
         node_id: "worker-tokyo-01".to_string(),
@@ -211,6 +211,8 @@ fn test_control_plane_runtime_config_credential_and_venue_isolation_hot_sync() {
             symbols: vec!["BTC/USDT".to_string(), "SOL/USDT".to_string()],
             account_ids: vec!["bn-main".to_string(), "bybit-uta-01".to_string()],
             allowed_exchanges: vec![ExchangeId::Binance, ExchangeId::Bybit],
+            primary_exchange: Some(ExchangeId::Binance),
+            target_exchanges: vec![ExchangeId::Bybit],
             depth_tier_key: "l2_20".to_string(),
             min_net_spread_bps: dec!(11.5),
             order_notional_usd: dec!(9000),
@@ -320,7 +322,7 @@ async fn test_exchange_scoped_strategy_lease_isolation_on_same_symbol() {
         WorkerCommandSyncResponse, WorkerNodeStatus,
     };
 
-    let node = WorkerExecutionNode::from_system_config(SystemConfig::default());
+    let node = WorkerExecutionNode::from_system_config(SystemConfig::paper_sandbox_default());
     let now = Utc::now().timestamp_millis();
 
     // Lease ONLY OKX BTC/USDT FundingRate (`allowed_exchanges = [Okx]`) onto this worker node
@@ -347,6 +349,8 @@ async fn test_exchange_scoped_strategy_lease_isolation_on_same_symbol() {
             symbols: vec!["BTC/USDT".to_string()],
             account_ids: vec!["okx-uta-01".to_string()],
             allowed_exchanges: vec![ExchangeId::Okx],
+            primary_exchange: None,
+            target_exchanges: vec![],
             depth_tier_key: "l2_top5".to_string(),
             min_net_spread_bps: dec!(2.0),
             order_notional_usd: dec!(1000),
@@ -401,4 +405,47 @@ async fn test_exchange_scoped_strategy_lease_isolation_on_same_symbol() {
             .has_open_position(ExchangeId::Binance, "BTC/USDT"),
         "Worker leased exclusively for OKX BTC/USDT must never execute Binance BTC/USDT"
     );
+}
+
+#[tokio::test]
+async fn test_hotcoin_worker_ws_tuple_funding_and_stale_book_rejection() {
+    use std::sync::atomic::AtomicU64;
+
+    use cex_arbitrage_worker::market::hotcoin::{parse_hotcoin_ws_frame, ParsedHotcoinWsFrame};
+
+    let known = vec!["BTC/USDT".to_string()];
+    let seq = AtomicU64::new(1);
+    let raw_fund =
+        r#"{"data":[["btcusdt","71150.20","71145.10","0.000125","0.000100",14400000,"0.000125"]]}"#;
+    match parse_hotcoin_ws_frame(raw_fund, &known, InstrumentType::Perp, &seq) {
+        Some(ParsedHotcoinWsFrame::Funding(items)) => {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].symbol, "BTC/USDT");
+            assert_eq!(items[0].funding_rate, dec!(0.000125));
+            assert_eq!(items[0].mark_price, Some(dec!(71150.20)));
+        }
+        other => panic!("Expected Hotcoin tuple Funding frame, got {:?}", other),
+    }
+
+    // 验证盘口过期 (>12s) 时执行节点绝不产生虚假跨所套利信号
+    let node = WorkerExecutionNode::from_system_config(SystemConfig::paper_sandbox_default());
+    let now = Utc::now().timestamp_millis();
+    node.store.update_book(make_book(
+        ExchangeId::Binance,
+        "BTC/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(95000), dec!(5))],
+        vec![(dec!(95010), dec!(5))],
+        now,
+    ));
+    node.store.update_book(make_book(
+        ExchangeId::Hotcoin,
+        "BTC/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(95500), dec!(5))],
+        vec![(dec!(95520), dec!(5))],
+        now - 20_000,
+    ));
+    node.evaluate_dirty_batch(&["BTC/USDT".to_string()]).await;
+    assert_eq!(node.opportunities_total(), 0);
 }

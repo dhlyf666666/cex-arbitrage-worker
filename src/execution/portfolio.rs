@@ -52,7 +52,9 @@ impl AccountPortfolio {
         };
         for &ex in targets {
             for (asset, qty) in &initial {
-                guard.spot_balances.insert((ex, asset.clone()), *qty);
+                if *qty > Decimal::ZERO {
+                    guard.spot_balances.insert((ex, asset.clone()), *qty);
+                }
             }
         }
     }

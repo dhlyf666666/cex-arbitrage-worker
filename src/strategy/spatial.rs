@@ -9,6 +9,8 @@ use crate::positions::InventoryRebalancer;
 use crate::strategy::ArbitrageStrategy;
 use crate::types::{ArbitrageOpportunity, InstrumentType, PlannedLeg, Side, StrategyKind};
 
+const MAX_STRATEGY_BOOK_STALENESS_MS: i64 = 12_000;
+
 #[derive(Default)]
 pub struct SpatialArbitrageStrategy {
     override_cfg: Option<SpatialStrategyConfig>,
@@ -50,6 +52,9 @@ impl SpatialArbitrageStrategy {
                 let Some(buy_book) = store.get_book(buy_ex, symbol, InstrumentType::Spot) else {
                     continue;
                 };
+                if now_ms.saturating_sub(buy_book.timestamp_ms) > MAX_STRATEGY_BOOK_STALENESS_MS {
+                    continue;
+                }
                 let Some(best_ask) = buy_book.best_ask() else {
                     continue;
                 };
@@ -67,6 +72,11 @@ impl SpatialArbitrageStrategy {
                     else {
                         continue;
                     };
+                    if now_ms.saturating_sub(sell_book.timestamp_ms)
+                        > MAX_STRATEGY_BOOK_STALENESS_MS
+                    {
+                        continue;
+                    }
                     let Some(best_bid) = sell_book.best_bid() else {
                         continue;
                     };

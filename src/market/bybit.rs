@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::watch;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
-use tracing::{debug, info};
+use tracing::{info, warn};
 
 use crate::config::ExchangeEndpointConfig;
 use crate::market::store::MarketStore;
@@ -73,6 +73,10 @@ impl LocalBybitBook {
 
 #[derive(Debug, Deserialize)]
 struct BybitEnvelope {
+    #[serde(default)]
+    success: Option<bool>,
+    #[serde(default)]
+    ret_msg: Option<String>,
     topic: Option<String>,
     #[serde(rename = "type", default)]
     msg_type: String,
@@ -124,9 +128,17 @@ pub async fn run_bybit_feed(
         match connect_bybit_once(&url, &symbols, instrument, &store, &mut shutdown).await {
             Ok(()) => break,
             Err(err) => {
-                debug!(
-                    "Bybit {} WS unavailable ({}), retrying in {}s",
-                    instrument, err, backoff_secs
+                let err_str = err.to_string();
+                store.record_feed_error(
+                    ExchangeId::Bybit,
+                    format!("{} WS: {}", instrument, err_str),
+                );
+                warn!(
+                    exchange = "bybit",
+                    instrument = %instrument,
+                    error = %err_str,
+                    retry_secs = backoff_secs,
+                    "Bybit 行情 WebSocket 连接中断，准备自动重连"
                 );
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
@@ -152,19 +164,18 @@ async fn connect_bybit_once(
         symbols.len()
     );
 
-    let mut args = Vec::new();
+    // 逐币对独立发送订阅帧，避免单个未上市交叉币对（如 SOLETH）导致整批订阅失败并卡死盘口快照
     for s in symbols {
         let ex_sym = to_exchange_symbol(ExchangeId::Bybit, s, instrument);
-        args.push(format!("orderbook.50.{}", ex_sym));
+        let mut sub_args = vec![format!("orderbook.50.{}", ex_sym)];
         if instrument == InstrumentType::Perp {
-            args.push(format!("tickers.{}", ex_sym));
+            sub_args.push(format!("tickers.{}", ex_sym));
         }
+        ws.send(Message::Text(
+            json!({ "op": "subscribe", "args": sub_args }).to_string(),
+        ))
+        .await?;
     }
-
-    ws.send(Message::Text(
-        json!({ "op": "subscribe", "args": args }).to_string(),
-    ))
-    .await?;
 
     let mut books: HashMap<String, LocalBybitBook> = HashMap::new();
     let mut ping_interval = tokio::time::interval(Duration::from_secs(20));
@@ -186,6 +197,25 @@ async fn connect_bybit_once(
                 match msg? {
                     Message::Text(text) => {
                         if let Ok(env) = serde_json::from_str::<BybitEnvelope>(&text) {
+                            if env.success == Some(false) {
+                                let msg = env.ret_msg.unwrap_or_else(|| "unknown".to_string());
+                                if msg.contains("Invalid symbol") {
+                                    info!(
+                                        exchange = "bybit",
+                                        instrument = %instrument,
+                                        detail = %msg,
+                                        "Bybit 跳过该市场未上市的交叉币对订阅"
+                                    );
+                                } else {
+                                    warn!(
+                                        exchange = "bybit",
+                                        instrument = %instrument,
+                                        ret_msg = %msg,
+                                        "Bybit WS 订阅指令返回错误"
+                                    );
+                                }
+                                continue;
+                            }
                             let (Some(topic), Some(data)) = (env.topic, env.data) else {
                                 continue;
                             };

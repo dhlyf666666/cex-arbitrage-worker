@@ -15,7 +15,7 @@ use tokio_tungstenite::{
     connect_async,
     tungstenite::{client::IntoClientRequest, http::HeaderValue, Message},
 };
-use tracing::{debug, info};
+use tracing::{info, warn};
 
 use crate::config::ExchangeEndpointConfig;
 use crate::execution::live::CredentialVault;
@@ -206,6 +206,7 @@ pub async fn run_astralx_feed(
     };
 
     let mut backoff_secs = 3u64;
+    let mut auth_fail_count = 0u64;
     loop {
         if *shutdown.borrow() || symbols.is_empty() {
             break;
@@ -232,10 +233,36 @@ pub async fn run_astralx_feed(
         {
             Ok(()) => break,
             Err(err) => {
-                debug!(
-                    "AstralX {} WS unavailable ({}), retrying in {}s",
-                    instrument, err, backoff_secs
+                let err_str = err.to_string();
+                store.record_feed_error(
+                    ExchangeId::Astralx,
+                    format!("{} WS: {}", instrument, err_str),
                 );
+                let is_auth = err_str.contains("401")
+                    || err_str.contains("403")
+                    || err_str.contains("Unauthorized");
+                if is_auth {
+                    auth_fail_count += 1;
+                    if auth_fail_count == 1 || auth_fail_count.is_multiple_of(10) {
+                        warn!(
+                            exchange = "astralx",
+                            instrument = %instrument,
+                            error = %err_str,
+                            attempts = auth_fail_count,
+                            "AstralX OpenAPI V10 行情流要求 API Key 鉴权，未配置密钥时暂停 60s 后重试"
+                        );
+                    }
+                    backoff_secs = 60;
+                } else {
+                    auth_fail_count = 0;
+                    warn!(
+                        exchange = "astralx",
+                        instrument = %instrument,
+                        error = %err_str,
+                        retry_secs = backoff_secs,
+                        "AstralX 行情 WebSocket 连接中断，准备自动重连"
+                    );
+                }
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
                     _ = shutdown.changed() => break,

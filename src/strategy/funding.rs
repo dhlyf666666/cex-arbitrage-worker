@@ -7,6 +7,9 @@ use crate::market::store::MarketStore;
 use crate::strategy::ArbitrageStrategy;
 use crate::types::{ArbitrageOpportunity, InstrumentType, PlannedLeg, Side, StrategyKind};
 
+const MAX_STRATEGY_BOOK_STALENESS_MS: i64 = 12_000;
+const MAX_STRATEGY_FUNDING_STALENESS_MS: i64 = 180_000;
+
 #[derive(Default)]
 pub struct FundingRateStrategy {
     override_cfg: Option<FundingStrategyConfig>,
@@ -40,6 +43,9 @@ impl FundingRateStrategy {
                 let Some(funding) = store.get_funding(ex, symbol) else {
                     continue;
                 };
+                if now_ms.saturating_sub(funding.timestamp_ms) > MAX_STRATEGY_FUNDING_STALENESS_MS {
+                    continue;
+                }
 
                 let funding_bps = funding.funding_rate_bps();
                 let apr_pct = funding.annualized_yield_pct();
@@ -55,6 +61,12 @@ impl FundingRateStrategy {
                 let Some(perp_book) = store.get_book(ex, symbol, InstrumentType::Perp) else {
                     continue;
                 };
+                if now_ms.saturating_sub(spot_book.timestamp_ms) > MAX_STRATEGY_BOOK_STALENESS_MS
+                    || now_ms.saturating_sub(perp_book.timestamp_ms)
+                        > MAX_STRATEGY_BOOK_STALENESS_MS
+                {
+                    continue;
+                }
 
                 let Some(spot_buy) = spot_book.vwap_buy_by_quote(target_quote) else {
                     continue;

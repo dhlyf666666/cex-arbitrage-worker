@@ -41,6 +41,15 @@ pub fn build_worker_probe_router(state: WorkerHttpState) -> Router {
 }
 
 async fn worker_health(State(st): State<WorkerHttpState>) -> impl IntoResponse {
+    let c_snap = st.node.cluster.snapshot();
+    let max_eval_us = c_snap
+        .sandboxes
+        .iter()
+        .map(|s| s.max_eval_us)
+        .max()
+        .unwrap_or(0);
+    let sla_breaches: u64 = c_snap.sandboxes.iter().map(|s| s.sla_breaches_total).sum();
+    let sandbox_panics: u64 = c_snap.sandboxes.iter().map(|s| s.panics_caught_total).sum();
     Json(json!({
         "status": "ok",
         "service": "arb-worker",
@@ -55,8 +64,20 @@ async fn worker_health(State(st): State<WorkerHttpState>) -> impl IntoResponse {
         "ticks_processed": st.node.processed_ticks_total(),
         "opportunities_detected": st.node.opportunities_total(),
         "trades_filled": st.node.fills_total(),
+        "rollbacks_total": st.node.rollbacks_total(),
         "realized_pnl_usd": st.node.cumulative_pnl_usd(),
         "outbox_buffered": st.node.outbox.len(),
+        "host_performance": st.node.observability.sample_host_perf(),
+        "pipeline_performance": {
+            "max_strategy_eval_us": max_eval_us,
+            "sla_breaches_total": sla_breaches,
+            "broadcast_lagged_total": st.node.observability.broadcast_lagged_total(),
+        },
+        "error_summary": {
+            "runtime_panics_total": st.node.observability.runtime_panics_total(),
+            "sandbox_panics_total": sandbox_panics,
+            "last_panic": st.node.observability.last_panic(),
+        },
     }))
 }
 

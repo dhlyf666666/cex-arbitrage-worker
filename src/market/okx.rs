@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::watch;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
-use tracing::{debug, info};
+use tracing::{info, warn};
 
 use crate::config::ExchangeEndpointConfig;
 use crate::market::store::MarketStore;
@@ -102,9 +102,13 @@ pub async fn run_okx_feed(
         {
             Ok(()) => break,
             Err(err) => {
-                debug!(
-                    "OKX Public WS disconnected ({}), retrying in {}s",
-                    err, backoff_secs
+                let err_str = err.to_string();
+                store.record_feed_error(ExchangeId::Okx, format!("Public WS: {}", err_str));
+                warn!(
+                    exchange = "okx",
+                    error = %err_str,
+                    retry_secs = backoff_secs,
+                    "OKX 行情 WebSocket 连接中断，准备自动重连"
                 );
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}

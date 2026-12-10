@@ -124,6 +124,10 @@ impl SubscriptionTopic {
                 }
             },
             ExchangeId::Astralx => format!("depth_full:{}", ex_sym),
+            ExchangeId::Hotcoin => match instrument {
+                InstrumentType::Spot => format!("market.{}.trade.depth", ex_sym),
+                InstrumentType::Perp => format!("perpetual.depth.{}", ex_sym),
+            },
         };
 
         Self {

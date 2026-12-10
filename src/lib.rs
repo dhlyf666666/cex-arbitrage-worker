@@ -5,6 +5,7 @@ pub mod execution;
 pub mod http_probe;
 pub mod market;
 pub mod node;
+pub mod observability;
 pub mod oms;
 pub mod persistence;
 pub mod positions;
