@@ -394,10 +394,9 @@ fn build_normalized_book(
 
     bids.sort_by_key(|x| std::cmp::Reverse(x.price));
     asks.sort_by_key(|x| x.price);
-    if bids[0].price > asks[0].price {
-        std::mem::swap(&mut bids, &mut asks);
-        bids.sort_by_key(|x| std::cmp::Reverse(x.price));
-        asks.sort_by_key(|x| x.price);
+    // 撮合瞬态出现买一 >= 卖一交叉帧时直接丢弃该帧，严禁翻转买卖盘导致深档挂单污染盘口顶层
+    if bids[0].price >= asks[0].price {
+        return None;
     }
     bids.truncate(20);
     asks.truncate(20);

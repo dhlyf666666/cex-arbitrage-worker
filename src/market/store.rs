@@ -82,6 +82,11 @@ impl MarketStore {
     }
 
     pub fn update_book(&self, snapshot: OrderBookSnapshot) {
+        if let (Some(best_bid), Some(best_ask)) = (snapshot.bids.first(), snapshot.asks.first()) {
+            if best_bid.price >= best_ask.price {
+                return;
+            }
+        }
         let ex = snapshot.exchange;
         let is_live = snapshot.source == FeedSource::LiveWs;
         let key = snapshot.key();
