@@ -1,3 +1,6 @@
+use std::sync::OnceLock;
+
+use dashmap::DashMap;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use uuid::Uuid;
@@ -7,26 +10,178 @@ use crate::execution::portfolio::AccountPortfolio;
 use crate::market::store::MarketStore;
 use crate::positions::InventoryRebalancer;
 use crate::strategy::ArbitrageStrategy;
-use crate::types::{ArbitrageOpportunity, InstrumentType, PlannedLeg, Side, StrategyKind};
+use crate::types::{
+    ArbitrageOpportunity, ExchangeId, InstrumentType, OrderBookSnapshot, PlannedLeg, Side,
+    StrategyKind,
+};
 
+/// 策略允许的最大盘口陈旧毫秒数。
 const MAX_STRATEGY_BOOK_STALENESS_MS: i64 = 12_000;
+/// 空间类与做市对冲类策略的最大合理毛价差上限（超过 150 bps 交由插针脱钩狙击引擎与充提校验接管）。
+const MAX_RATIONAL_SPATIAL_SPREAD_BPS: Decimal = dec!(150.0);
+/// 被动做市挂单允许的目标所自身买卖盘口最大点差（防止宽点差空盘口产生虚假挂单套利信号）。
+const MAX_MAKER_BOOK_SPREAD_BPS: Decimal = dec!(22.0);
+/// 主从被动做市挂单逆向选择安全缓冲（bps）。
+const MAKER_ADVERSE_SELECTION_BPS: Decimal = dec!(1.8);
+/// 主所卖价相对从所卖一价的最小领先比例（允许最多落后 8 bps 内贴盘挂买单捕捉主从收敛）。
+const MAKER_ANCHOR_LEAD_FLOOR: Decimal = dec!(0.9992);
+/// 永续合约被动挂单默认费率上限（bps）。
+const PERP_MAKER_FEE_CAP_BPS: Decimal = dec!(2.0);
+/// 跨所永续基差均值回归环形采样窗口容量。
+const SPREAD_RING_CAPACITY: usize = 48;
+/// 跨所永续基差两次有效采样的最小时间间隔（毫秒）。
+const SPREAD_SAMPLE_INTERVAL_MS: i64 = 1_500;
+/// 触发永续基差 Z-Score 均值回归所需的最小历史样本数。
+const MIN_ZSCORE_SAMPLES: usize = 12;
+/// 触发永续基差均值回归的最小 Z-Score 倍数。
+const MIN_BASIS_ZSCORE: Decimal = dec!(2.2);
+/// Z-Score 分母标准差下限（bps），避免极低波动期微小抖动误触发。
+const MIN_STD_DEV_FLOOR_BPS: Decimal = dec!(1.2);
 
+type SpreadPairKey = (ExchangeId, ExchangeId, String);
+
+/// 固定容量的跨所永续价差环形统计窗口，零堆分配维护滚动均值与标准差。
+#[derive(Clone)]
+struct RollingSpreadWindow {
+    samples: [f64; SPREAD_RING_CAPACITY],
+    len: usize,
+    cursor: usize,
+    last_sample_ms: i64,
+}
+
+impl Default for RollingSpreadWindow {
+    fn default() -> Self {
+        Self {
+            samples: [0.0; SPREAD_RING_CAPACITY],
+            len: 0,
+            cursor: 0,
+            last_sample_ms: i64::MIN,
+        }
+    }
+}
+
+impl RollingSpreadWindow {
+    /// 按采样间隔追加最新中间价差样本（bps）。
+    fn observe(&mut self, spread_bps: f64, now_ms: i64) {
+        if now_ms.saturating_sub(self.last_sample_ms) < SPREAD_SAMPLE_INTERVAL_MS {
+            return;
+        }
+        self.samples[self.cursor] = spread_bps;
+        self.cursor = (self.cursor + 1) % SPREAD_RING_CAPACITY;
+        if self.len < SPREAD_RING_CAPACITY {
+            self.len += 1;
+        }
+        self.last_sample_ms = now_ms;
+    }
+
+    /// 计算当前窗口内的均值与总体标准差（样本数不足时返回 `None`）。
+    fn mean_and_std(&self) -> Option<(Decimal, Decimal)> {
+        if self.len < MIN_ZSCORE_SAMPLES {
+            return None;
+        }
+        let slice = &self.samples[..self.len];
+        let count = self.len as f64;
+        let mean = slice.iter().sum::<f64>() / count;
+        let variance = slice
+            .iter()
+            .map(|v| {
+                let diff = *v - mean;
+                diff * diff
+            })
+            .sum::<f64>()
+            / count;
+        let std_dev = variance.sqrt();
+        let mean_dec = Decimal::from_f64_retain(mean)?.round_dp(4);
+        let std_dec = Decimal::from_f64_retain(std_dev)?.round_dp(4);
+        Some((mean_dec, std_dec))
+    }
+}
+
+fn global_spread_windows() -> &'static DashMap<SpreadPairKey, RollingSpreadWindow> {
+    static WINDOWS: OnceLock<DashMap<SpreadPairKey, RollingSpreadWindow>> = OnceLock::new();
+    WINDOWS.get_or_init(DashMap::new)
+}
+
+fn decimal_to_f64(val: Decimal) -> f64 {
+    (val.mantissa() as f64) / 10f64.powi(val.scale() as i32)
+}
+
+fn anchor_tier_rank(ex: ExchangeId) -> u8 {
+    match ex {
+        ExchangeId::Binance => 0,
+        ExchangeId::Okx => 1,
+        ExchangeId::Bybit => 2,
+        ExchangeId::Astralx | ExchangeId::Hotcoin => 3,
+    }
+}
+
+/// 跨所空间、主从做市对冲与双永续价差扫描共享只读上下文（收敛方法入参 <= 5 个）。
+struct SpatialScanContext<'a> {
+    cfg: &'a SpatialStrategyConfig,
+    store: &'a MarketStore,
+    exchanges: &'a ExchangesConfig,
+    portfolio: Option<&'a AccountPortfolio>,
+    now_ms: i64,
+}
+
+impl<'a> SpatialScanContext<'a> {
+    /// 获取新鲜且满足基础有效性的指定市场盘口快照。
+    fn fresh_book(
+        &self,
+        ex: ExchangeId,
+        symbol: &str,
+        instrument: InstrumentType,
+    ) -> Option<std::sync::Arc<OrderBookSnapshot>> {
+        let book = self.store.get_book(ex, symbol, instrument)?;
+        if self.now_ms.saturating_sub(book.timestamp_ms) > MAX_STRATEGY_BOOK_STALENESS_MS {
+            return None;
+        }
+        Some(book)
+    }
+}
+
+/// 跨所空间与衍生品价差策略引擎：统一评估现货双吃、双永续极速价差、主从被动做市对冲及永续基差均值回归四类算法。
 #[derive(Default)]
 pub struct SpatialArbitrageStrategy {
     override_cfg: Option<SpatialStrategyConfig>,
 }
 
 impl SpatialArbitrageStrategy {
+    /// 使用指定静态配置构造空间套利策略实例。
     pub fn new(config: SpatialStrategyConfig) -> Self {
         Self {
             override_cfg: Some(config),
         }
     }
 
+    /// 构造跟随运行时配置热更新的动态空间套利策略实例。
     pub fn dynamic() -> Self {
         Self { override_cfg: None }
     }
 
+    /// 预热指定交易所对的永续历史价差基线（供回测与确定性单元测试注入滚动样本）。
+    pub fn seed_perp_spread_history(
+        buy_ex: ExchangeId,
+        sell_ex: ExchangeId,
+        symbol: &str,
+        historical_spreads_bps: &[Decimal],
+        base_ts_ms: i64,
+    ) {
+        let key = (buy_ex, sell_ex, symbol.to_string());
+        let mut win = RollingSpreadWindow::default();
+        for (idx, val) in historical_spreads_bps.iter().enumerate() {
+            let ts = base_ts_ms + (idx as i64) * (SPREAD_SAMPLE_INTERVAL_MS + 10);
+            win.observe(decimal_to_f64(*val), ts);
+        }
+        global_spread_windows().insert(key, win);
+    }
+
+    /// 清空全局跨所永续价差统计缓存。
+    pub fn clear_perp_spread_history() {
+        global_spread_windows().clear();
+    }
+
+    /// 使用给定配置与交易所参数扫描配置的全部交易对。
     pub fn evaluate_with_config(
         cfg: &SpatialStrategyConfig,
         store: &MarketStore,
@@ -34,10 +189,17 @@ impl SpatialArbitrageStrategy {
         portfolio: Option<&AccountPortfolio>,
         now_ms: i64,
     ) -> Vec<ArbitrageOpportunity> {
-        Self::evaluate_slice(cfg, &cfg.symbols, store, exchanges, portfolio, now_ms)
+        let ctx = SpatialScanContext {
+            cfg,
+            store,
+            exchanges,
+            portfolio,
+            now_ms,
+        };
+        Self::evaluate_slice(&ctx, &cfg.symbols)
     }
 
-    /// 针对脏币对切片直接评估跨所空间价差，避免热路径克隆整份 `SpatialStrategyConfig`（入参保持 `<= 5` 个）。
+    /// 针对脏币对切片直接评估四类跨所空间与永续价差机会，避免热路径克隆配置。
     pub fn evaluate_for_symbols(
         sys_cfg: &SystemConfig,
         symbols: &[String],
@@ -45,185 +207,49 @@ impl SpatialArbitrageStrategy {
         portfolio: Option<&AccountPortfolio>,
         now_ms: i64,
     ) -> Vec<ArbitrageOpportunity> {
-        Self::evaluate_slice(
-            &sys_cfg.strategies.spatial,
-            symbols,
+        let ctx = SpatialScanContext {
+            cfg: &sys_cfg.strategies.spatial,
             store,
-            &sys_cfg.exchanges,
+            exchanges: &sys_cfg.exchanges,
             portfolio,
             now_ms,
-        )
+        };
+        Self::evaluate_slice(&ctx, symbols)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn evaluate_slice(
-        cfg: &SpatialStrategyConfig,
+        ctx: &SpatialScanContext<'_>,
         symbols: &[String],
-        store: &MarketStore,
-        exchanges: &ExchangesConfig,
-        portfolio: Option<&AccountPortfolio>,
-        now_ms: i64,
     ) -> Vec<ArbitrageOpportunity> {
         let mut opportunities = Vec::new();
-        let active_exchanges = exchanges.enabled_exchanges();
-        if active_exchanges.len() < 2 {
+        let active_exchanges = ctx.exchanges.enabled_exchanges();
+        if active_exchanges.len() < 2 || ctx.cfg.target_notional_usd <= Decimal::ZERO {
             return opportunities;
         }
-
-        let target_quote = cfg.target_notional_usd;
-        if target_quote <= Decimal::ZERO {
-            return opportunities;
-        }
-
-        let min_coverage = cfg.min_depth_coverage_ratio.max(dec!(1.0));
 
         for symbol in symbols {
             for &buy_ex in &active_exchanges {
-                let Some(buy_book) = store.get_book(buy_ex, symbol, InstrumentType::Spot) else {
-                    continue;
-                };
-                if now_ms.saturating_sub(buy_book.timestamp_ms) > MAX_STRATEGY_BOOK_STALENESS_MS {
-                    continue;
-                }
-                let Some(best_ask) = buy_book.best_ask() else {
-                    continue;
-                };
-
-                // Require L2 ask liquidity >= target_notional * min_depth_coverage_ratio
-                if buy_book.total_ask_quote_depth() < target_quote * min_coverage {
-                    continue;
-                }
-
                 for &sell_ex in &active_exchanges {
                     if buy_ex == sell_ex {
                         continue;
                     }
-                    let Some(sell_book) = store.get_book(sell_ex, symbol, InstrumentType::Spot)
-                    else {
-                        continue;
-                    };
-                    if now_ms.saturating_sub(sell_book.timestamp_ms)
-                        > MAX_STRATEGY_BOOK_STALENESS_MS
+                    if let Some(opp) = Self::evaluate_spot_taker_pair(ctx, symbol, buy_ex, sell_ex)
                     {
-                        continue;
+                        opportunities.push(opp);
                     }
-                    let Some(best_bid) = sell_book.best_bid() else {
-                        continue;
-                    };
-
-                    if best_bid.price <= best_ask.price {
-                        continue;
+                    if let Some(opp) = Self::evaluate_perp_taker_pair(ctx, symbol, buy_ex, sell_ex)
+                    {
+                        opportunities.push(opp);
                     }
-
-                    let Some(buy_fill) = buy_book.vwap_buy_by_quote(target_quote) else {
-                        continue;
-                    };
-                    let base_qty = buy_fill.base_qty.round_dp(6);
-                    if base_qty <= Decimal::ZERO {
-                        continue;
+                    if let Some(opp) =
+                        Self::evaluate_lead_lag_maker_taker(ctx, symbol, buy_ex, sell_ex)
+                    {
+                        opportunities.push(opp);
                     }
-
-                    if sell_book.total_bid_base_depth() < base_qty * min_coverage {
-                        continue;
-                    }
-
-                    let Some(sell_fill) = sell_book.vwap_sell_base(base_qty) else {
-                        continue;
-                    };
-
-                    let actual_buy_quote = base_qty * buy_fill.avg_price;
-                    if actual_buy_quote <= Decimal::ZERO {
-                        continue;
-                    }
-
-                    let buy_fee_rate = exchanges.taker_fee_rate(buy_ex, InstrumentType::Spot);
-                    let sell_fee_rate = exchanges.taker_fee_rate(sell_ex, InstrumentType::Spot);
-
-                    let buy_fee_usd = actual_buy_quote * buy_fee_rate;
-                    let sell_fee_usd = sell_fill.quote_qty * sell_fee_rate;
-                    let slippage_reserve_usd =
-                        actual_buy_quote * (cfg.slippage_buffer_bps / dec!(10000));
-
-                    let gross_profit_usd = sell_fill.quote_qty - actual_buy_quote;
-                    let total_fees_usd = buy_fee_usd + sell_fee_usd;
-                    let net_profit_usd = gross_profit_usd - total_fees_usd - slippage_reserve_usd;
-
-                    let gross_edge_bps = (gross_profit_usd / actual_buy_quote) * dec!(10000);
-                    let fees_bps =
-                        ((total_fees_usd + slippage_reserve_usd) / actual_buy_quote) * dec!(10000);
-                    let net_edge_bps = (net_profit_usd / actual_buy_quote) * dec!(10000);
-
-                    // Inventory-aware dynamic threshold adjustment
-                    let skew_adj_bps = portfolio
-                        .map(|pf| {
-                            InventoryRebalancer::route_skew_threshold_adjustment_bps(
-                                pf,
-                                buy_ex,
-                                sell_ex,
-                                symbol,
-                                cfg.inventory_skew_bias_bps,
-                            )
-                        })
-                        .unwrap_or(Decimal::ZERO);
-                    let effective_threshold_bps =
-                        (cfg.min_net_spread_bps + skew_adj_bps).max(dec!(1.0));
-
-                    if net_edge_bps >= effective_threshold_bps && net_profit_usd > Decimal::ZERO {
-                        let route_key = format!(
-                            "spatial:{}:{}:{}",
-                            symbol,
-                            buy_ex.as_str(),
-                            sell_ex.as_str()
-                        );
-                        let skew_note = if skew_adj_bps.abs() >= dec!(0.1) {
-                            format!(" [skew {:+.2}bps]", skew_adj_bps)
-                        } else {
-                            String::new()
-                        };
-                        let summary = format!(
-                            "{} Buy {} @ {} -> Sell {} @ {} (+{:.2} bps net){}",
-                            symbol,
-                            buy_ex,
-                            buy_fill.avg_price.round_dp(2),
-                            sell_ex,
-                            sell_fill.avg_price.round_dp(2),
-                            net_edge_bps,
-                            skew_note
-                        );
-
-                        opportunities.push(ArbitrageOpportunity {
-                            id: Uuid::new_v4(),
-                            strategy: StrategyKind::Spatial,
-                            route_key,
-                            summary,
-                            gross_edge_bps: gross_edge_bps.round_dp(2),
-                            estimated_fees_bps: fees_bps.round_dp(2),
-                            net_edge_bps: net_edge_bps.round_dp(2),
-                            notional_usd: actual_buy_quote.round_dp(2),
-                            expected_profit_usd: net_profit_usd.round_dp(4),
-                            annualized_yield_pct: None,
-                            legs: vec![
-                                PlannedLeg {
-                                    leg_index: 0,
-                                    exchange: buy_ex,
-                                    symbol: symbol.clone(),
-                                    instrument: InstrumentType::Spot,
-                                    side: Side::Buy,
-                                    expected_price: buy_fill.avg_price.round_dp(6),
-                                    quantity: base_qty,
-                                },
-                                PlannedLeg {
-                                    leg_index: 1,
-                                    exchange: sell_ex,
-                                    symbol: symbol.clone(),
-                                    instrument: InstrumentType::Spot,
-                                    side: Side::Sell,
-                                    expected_price: sell_fill.avg_price.round_dp(6),
-                                    quantity: base_qty,
-                                },
-                            ],
-                            detected_at_ms: now_ms,
-                        });
+                    if let Some(opp) =
+                        Self::evaluate_perp_basis_zscore_pair(ctx, symbol, buy_ex, sell_ex)
+                    {
+                        opportunities.push(opp);
                     }
                 }
             }
@@ -233,6 +259,438 @@ impl SpatialArbitrageStrategy {
         opportunities
     }
 
+    /// 算法 1 (`spatial:`): 跨所现货双边吃单套利（Spot Taker Buy + Spot Taker Sell）。
+    fn evaluate_spot_taker_pair(
+        ctx: &SpatialScanContext<'_>,
+        symbol: &str,
+        buy_ex: ExchangeId,
+        sell_ex: ExchangeId,
+    ) -> Option<ArbitrageOpportunity> {
+        let target_quote = ctx.cfg.target_notional_usd;
+        let min_cov = ctx.cfg.min_depth_coverage_ratio.max(dec!(1.0));
+        let buy_book = ctx.fresh_book(buy_ex, symbol, InstrumentType::Spot)?;
+        let sell_book = ctx.fresh_book(sell_ex, symbol, InstrumentType::Spot)?;
+        if buy_book.best_bid().is_none()
+            || sell_book.best_bid()?.price <= buy_book.best_ask()?.price
+        {
+            return None;
+        }
+        if buy_book.total_ask_quote_depth() < target_quote * min_cov {
+            return None;
+        }
+
+        let buy_fill = buy_book.vwap_buy_by_quote(target_quote)?;
+        let base_qty = buy_fill.base_qty.round_dp(6);
+        if base_qty <= Decimal::ZERO || sell_book.total_bid_base_depth() < base_qty * min_cov {
+            return None;
+        }
+        let sell_fill = sell_book.vwap_sell_base(base_qty)?;
+        let actual_buy_quote = base_qty * buy_fill.avg_price;
+        if actual_buy_quote <= Decimal::ZERO {
+            return None;
+        }
+
+        let buy_fee = actual_buy_quote * ctx.exchanges.taker_fee_rate(buy_ex, InstrumentType::Spot);
+        let sell_fee =
+            sell_fill.quote_qty * ctx.exchanges.taker_fee_rate(sell_ex, InstrumentType::Spot);
+        let slip_usd = actual_buy_quote * (ctx.cfg.slippage_buffer_bps / dec!(10000));
+        let gross_usd = sell_fill.quote_qty - actual_buy_quote;
+        let net_usd = gross_usd - buy_fee - sell_fee - slip_usd;
+        let gross_bps = (gross_usd / actual_buy_quote) * dec!(10000);
+        let fees_bps = ((buy_fee + sell_fee + slip_usd) / actual_buy_quote) * dec!(10000);
+        let net_bps = (net_usd / actual_buy_quote) * dec!(10000);
+
+        let skew_adj = ctx
+            .portfolio
+            .map(|pf| {
+                InventoryRebalancer::route_skew_threshold_adjustment_bps(
+                    pf,
+                    buy_ex,
+                    sell_ex,
+                    symbol,
+                    ctx.cfg.inventory_skew_bias_bps,
+                )
+            })
+            .unwrap_or(Decimal::ZERO);
+        let min_req_bps = (ctx.cfg.min_net_spread_bps + skew_adj).max(dec!(1.0));
+        if net_bps < min_req_bps || net_usd <= Decimal::ZERO {
+            return None;
+        }
+
+        let skew_note = if skew_adj.abs() >= dec!(0.1) {
+            format!(" [skew {:+.2}bps]", skew_adj)
+        } else {
+            String::new()
+        };
+        Some(ArbitrageOpportunity {
+            id: Uuid::new_v4(),
+            strategy: StrategyKind::Spatial,
+            route_key: format!(
+                "spatial:{}:{}:{}",
+                symbol,
+                buy_ex.as_str(),
+                sell_ex.as_str()
+            ),
+            summary: format!(
+                "{} Buy {} @ {} -> Sell {} @ {} (+{:.2} bps net){}",
+                symbol,
+                buy_ex,
+                buy_fill.avg_price.round_dp(4),
+                sell_ex,
+                sell_fill.avg_price.round_dp(4),
+                net_bps,
+                skew_note
+            ),
+            gross_edge_bps: gross_bps.round_dp(2),
+            estimated_fees_bps: fees_bps.round_dp(2),
+            net_edge_bps: net_bps.round_dp(2),
+            notional_usd: actual_buy_quote.round_dp(2),
+            expected_profit_usd: net_usd.round_dp(4),
+            annualized_yield_pct: None,
+            legs: vec![
+                PlannedLeg {
+                    leg_index: 0,
+                    exchange: buy_ex,
+                    symbol: symbol.to_string(),
+                    instrument: InstrumentType::Spot,
+                    side: Side::Buy,
+                    expected_price: buy_fill.avg_price.round_dp(6),
+                    quantity: base_qty,
+                },
+                PlannedLeg {
+                    leg_index: 1,
+                    exchange: sell_ex,
+                    symbol: symbol.to_string(),
+                    instrument: InstrumentType::Spot,
+                    side: Side::Sell,
+                    expected_price: sell_fill.avg_price.round_dp(6),
+                    quantity: base_qty,
+                },
+            ],
+            detected_at_ms: ctx.now_ms,
+        })
+    }
+
+    /// 算法 2 (`perp_spatial:`): 跨所双永续合约极速价差套利（Perp Long Taker + Perp Short Taker，无需预置现货库存且双边合约费率更低）。
+    fn evaluate_perp_taker_pair(
+        ctx: &SpatialScanContext<'_>,
+        symbol: &str,
+        buy_ex: ExchangeId,
+        sell_ex: ExchangeId,
+    ) -> Option<ArbitrageOpportunity> {
+        let target_quote = ctx.cfg.target_notional_usd;
+        let min_cov = ctx.cfg.min_depth_coverage_ratio.max(dec!(1.0));
+        let buy_book = ctx.fresh_book(buy_ex, symbol, InstrumentType::Perp)?;
+        let sell_book = ctx.fresh_book(sell_ex, symbol, InstrumentType::Perp)?;
+        if sell_book.best_bid()?.price <= buy_book.best_ask()?.price {
+            return None;
+        }
+        if buy_book.total_ask_quote_depth() < target_quote * min_cov {
+            return None;
+        }
+
+        let buy_fill = buy_book.vwap_buy_by_quote(target_quote)?;
+        let base_qty = buy_fill.base_qty.round_dp(6);
+        if base_qty <= Decimal::ZERO || sell_book.total_bid_base_depth() < base_qty * min_cov {
+            return None;
+        }
+        let sell_fill = sell_book.vwap_sell_base(base_qty)?;
+        let actual_quote = base_qty * buy_fill.avg_price;
+        if actual_quote <= Decimal::ZERO {
+            return None;
+        }
+
+        let buy_fee = actual_quote * ctx.exchanges.taker_fee_rate(buy_ex, InstrumentType::Perp);
+        let sell_fee =
+            sell_fill.quote_qty * ctx.exchanges.taker_fee_rate(sell_ex, InstrumentType::Perp);
+        let slip_usd = actual_quote * (ctx.cfg.slippage_buffer_bps / dec!(10000));
+        let gross_usd = sell_fill.quote_qty - actual_quote;
+        let net_usd = gross_usd - buy_fee - sell_fee - slip_usd;
+        let gross_bps = (gross_usd / actual_quote) * dec!(10000);
+        if gross_bps > MAX_RATIONAL_SPATIAL_SPREAD_BPS {
+            return None;
+        }
+        let fees_bps = ((buy_fee + sell_fee + slip_usd) / actual_quote) * dec!(10000);
+        let net_bps = (net_usd / actual_quote) * dec!(10000);
+        let min_req_bps = (ctx.cfg.min_net_spread_bps * dec!(0.35)).max(dec!(1.2));
+        if net_bps < min_req_bps || net_usd <= Decimal::ZERO {
+            return None;
+        }
+
+        Some(ArbitrageOpportunity {
+            id: Uuid::new_v4(),
+            strategy: StrategyKind::Spatial,
+            route_key: format!(
+                "perp_spatial:{}:{}:{}",
+                symbol,
+                buy_ex.as_str(),
+                sell_ex.as_str()
+            ),
+            summary: format!(
+                "{} Dual-Perp Long {} @ {} / Short {} @ {} (+{:.2} bps net)",
+                symbol,
+                buy_ex,
+                buy_fill.avg_price.round_dp(4),
+                sell_ex,
+                sell_fill.avg_price.round_dp(4),
+                net_bps
+            ),
+            gross_edge_bps: gross_bps.round_dp(2),
+            estimated_fees_bps: fees_bps.round_dp(2),
+            net_edge_bps: net_bps.round_dp(2),
+            notional_usd: actual_quote.round_dp(2),
+            expected_profit_usd: net_usd.round_dp(4),
+            annualized_yield_pct: None,
+            legs: vec![
+                PlannedLeg {
+                    leg_index: 0,
+                    exchange: buy_ex,
+                    symbol: symbol.to_string(),
+                    instrument: InstrumentType::Perp,
+                    side: Side::Buy,
+                    expected_price: buy_fill.avg_price.round_dp(6),
+                    quantity: base_qty,
+                },
+                PlannedLeg {
+                    leg_index: 1,
+                    exchange: sell_ex,
+                    symbol: symbol.to_string(),
+                    instrument: InstrumentType::Perp,
+                    side: Side::Sell,
+                    expected_price: sell_fill.avg_price.round_dp(6),
+                    quantity: base_qty,
+                },
+            ],
+            detected_at_ms: ctx.now_ms,
+        })
+    }
+
+    /// 算法 3 (`maker_taker:`): 主从所滞后被动做市对冲（在滞后从盘紧点差 BBO 挂 Post-Only 被动单省手续费 + 主流锚定所永续合约吃单对冲）。
+    fn evaluate_lead_lag_maker_taker(
+        ctx: &SpatialScanContext<'_>,
+        symbol: &str,
+        maker_ex: ExchangeId,
+        anchor_ex: ExchangeId,
+    ) -> Option<ArbitrageOpportunity> {
+        if anchor_tier_rank(anchor_ex) > 2
+            || anchor_tier_rank(maker_ex) < anchor_tier_rank(anchor_ex)
+        {
+            return None;
+        }
+        let anchor_perp = ctx.fresh_book(anchor_ex, symbol, InstrumentType::Perp)?;
+        let (maker_inst, maker_book, maker_fee_bps) =
+            Self::select_tight_maker_book(ctx, maker_ex, symbol)?;
+        let maker_bid = maker_book.best_bid()?.price;
+        let maker_ask = maker_book.best_ask()?.price;
+        if maker_bid <= Decimal::ZERO {
+            return None;
+        }
+
+        let base_qty = (ctx.cfg.target_notional_usd / maker_bid).round_dp(6);
+        if base_qty <= Decimal::ZERO {
+            return None;
+        }
+        let anchor_sell = anchor_perp.vwap_sell_base(base_qty)?;
+        if anchor_sell.avg_price < maker_ask * MAKER_ANCHOR_LEAD_FLOOR {
+            return None;
+        }
+
+        let gross_bps = ((anchor_sell.avg_price - maker_bid) / maker_bid) * dec!(10000);
+        if gross_bps <= Decimal::ZERO || gross_bps > MAX_RATIONAL_SPATIAL_SPREAD_BPS {
+            return None;
+        }
+        let anchor_taker_bps = ctx.exchanges.get(anchor_ex).perp_taker_fee_bps;
+        let total_cost_bps = maker_fee_bps + anchor_taker_bps + MAKER_ADVERSE_SELECTION_BPS;
+        let net_bps = gross_bps - total_cost_bps;
+        let min_req_bps = (ctx.cfg.min_net_spread_bps * dec!(0.35)).max(dec!(1.2));
+        if net_bps < min_req_bps {
+            return None;
+        }
+
+        let notional_usd = (base_qty * maker_bid).round_dp(2);
+        let expected_profit_usd = ((notional_usd * net_bps) / dec!(10000)).round_dp(4);
+        Some(ArbitrageOpportunity {
+            id: Uuid::new_v4(),
+            strategy: StrategyKind::Spatial,
+            route_key: format!(
+                "maker_taker:{}:{}:{}",
+                symbol,
+                maker_ex.as_str(),
+                anchor_ex.as_str()
+            ),
+            summary: format!(
+                "{} Post-Only {:?} Buy {} @ {} -> Perp Hedge {} @ {} (+{:.2} bps net)",
+                symbol,
+                maker_inst,
+                maker_ex,
+                maker_bid.round_dp(4),
+                anchor_ex,
+                anchor_sell.avg_price.round_dp(4),
+                net_bps
+            ),
+            gross_edge_bps: gross_bps.round_dp(2),
+            estimated_fees_bps: total_cost_bps.round_dp(2),
+            net_edge_bps: net_bps.round_dp(2),
+            notional_usd,
+            expected_profit_usd,
+            annualized_yield_pct: None,
+            legs: vec![
+                PlannedLeg {
+                    leg_index: 0,
+                    exchange: maker_ex,
+                    symbol: symbol.to_string(),
+                    instrument: maker_inst,
+                    side: Side::Buy,
+                    expected_price: maker_bid.round_dp(6),
+                    quantity: base_qty,
+                },
+                PlannedLeg {
+                    leg_index: 1,
+                    exchange: anchor_ex,
+                    symbol: symbol.to_string(),
+                    instrument: InstrumentType::Perp,
+                    side: Side::Sell,
+                    expected_price: anchor_sell.avg_price.round_dp(6),
+                    quantity: base_qty,
+                },
+            ],
+            detected_at_ms: ctx.now_ms,
+        })
+    }
+
+    /// 优先挑选目标从盘点差收敛（`<= 22 bps`）且挂单费率更低的永续或现货盘口用于 Post-Only 被动做市。
+    fn select_tight_maker_book(
+        ctx: &SpatialScanContext<'_>,
+        maker_ex: ExchangeId,
+        symbol: &str,
+    ) -> Option<(InstrumentType, std::sync::Arc<OrderBookSnapshot>, Decimal)> {
+        let ex_cfg = ctx.exchanges.get(maker_ex);
+        if let Some(perp_book) = ctx.fresh_book(maker_ex, symbol, InstrumentType::Perp) {
+            if perp_book
+                .spread_bps()
+                .is_some_and(|sp| sp >= Decimal::ZERO && sp <= MAX_MAKER_BOOK_SPREAD_BPS)
+            {
+                let perp_maker_bps = ex_cfg.maker_fee_bps.min(PERP_MAKER_FEE_CAP_BPS);
+                return Some((InstrumentType::Perp, perp_book, perp_maker_bps));
+            }
+        }
+        let spot_book = ctx.fresh_book(maker_ex, symbol, InstrumentType::Spot)?;
+        let sp = spot_book.spread_bps()?;
+        if sp < Decimal::ZERO || sp > MAX_MAKER_BOOK_SPREAD_BPS {
+            return None;
+        }
+        Some((InstrumentType::Spot, spot_book, ex_cfg.maker_fee_bps))
+    }
+
+    /// 算法 4 (`basis_mr:`): 跨所双永续价差 / 基差 Z-Score 统计均值回归套利（捕捉相对历史滚动基线的异常偏离）。
+    fn evaluate_perp_basis_zscore_pair(
+        ctx: &SpatialScanContext<'_>,
+        symbol: &str,
+        buy_ex: ExchangeId,
+        sell_ex: ExchangeId,
+    ) -> Option<ArbitrageOpportunity> {
+        let buy_book = ctx.fresh_book(buy_ex, symbol, InstrumentType::Perp)?;
+        let sell_book = ctx.fresh_book(sell_ex, symbol, InstrumentType::Perp)?;
+        let buy_mid = buy_book.mid_price()?;
+        let sell_mid = sell_book.mid_price()?;
+        if buy_mid <= Decimal::ZERO {
+            return None;
+        }
+        let mid_spread_bps = ((sell_mid - buy_mid) / buy_mid) * dec!(10000);
+        if mid_spread_bps.abs() > MAX_RATIONAL_SPATIAL_SPREAD_BPS {
+            return None;
+        }
+
+        let key = (buy_ex, sell_ex, symbol.to_string());
+        let stats_opt = {
+            let mut entry = global_spread_windows().entry(key).or_default();
+            let stats = entry.mean_and_std();
+            entry.observe(decimal_to_f64(mid_spread_bps), ctx.now_ms);
+            stats
+        };
+        let (mean_bps, raw_std_bps) = stats_opt?;
+        let std_bps = raw_std_bps.max(MIN_STD_DEV_FLOOR_BPS);
+
+        let buy_fill = buy_book.vwap_buy_by_quote(ctx.cfg.target_notional_usd)?;
+        let base_qty = buy_fill.base_qty.round_dp(6);
+        if base_qty <= Decimal::ZERO {
+            return None;
+        }
+        let sell_fill = sell_book.vwap_sell_base(base_qty)?;
+        let exec_spread_bps =
+            ((sell_fill.avg_price - buy_fill.avg_price) / buy_fill.avg_price) * dec!(10000);
+        let reversion_bps = exec_spread_bps - mean_bps;
+        if reversion_bps <= Decimal::ZERO || reversion_bps > MAX_RATIONAL_SPATIAL_SPREAD_BPS {
+            return None;
+        }
+
+        let z_score = reversion_bps / std_bps;
+        if z_score < MIN_BASIS_ZSCORE {
+            return None;
+        }
+        let entry_fees_bps = ctx.exchanges.get(buy_ex).perp_taker_fee_bps
+            + ctx.exchanges.get(sell_ex).perp_taker_fee_bps
+            + ctx.cfg.slippage_buffer_bps;
+        let net_reversion_bps = reversion_bps - entry_fees_bps;
+        let min_req_bps = (ctx.cfg.min_net_spread_bps * dec!(0.35)).max(dec!(1.5));
+        if net_reversion_bps < min_req_bps {
+            return None;
+        }
+
+        let notional_usd = (base_qty * buy_fill.avg_price).round_dp(2);
+        let expected_profit_usd = ((notional_usd * net_reversion_bps) / dec!(10000)).round_dp(4);
+        Some(ArbitrageOpportunity {
+            id: Uuid::new_v4(),
+            strategy: StrategyKind::Spatial,
+            route_key: format!(
+                "basis_mr:{}:{}:{}",
+                symbol,
+                buy_ex.as_str(),
+                sell_ex.as_str()
+            ),
+            summary: format!(
+                "{} Perp Z-Score={:.2} Long {} @ {} / Short {} @ {} (Spread {:+.1} vs Mean {:+.1} bps, +{:.2} bps net)",
+                symbol,
+                z_score,
+                buy_ex,
+                buy_fill.avg_price.round_dp(4),
+                sell_ex,
+                sell_fill.avg_price.round_dp(4),
+                exec_spread_bps,
+                mean_bps,
+                net_reversion_bps
+            ),
+            gross_edge_bps: reversion_bps.round_dp(2),
+            estimated_fees_bps: entry_fees_bps.round_dp(2),
+            net_edge_bps: net_reversion_bps.round_dp(2),
+            notional_usd,
+            expected_profit_usd,
+            annualized_yield_pct: None,
+            legs: vec![
+                PlannedLeg {
+                    leg_index: 0,
+                    exchange: buy_ex,
+                    symbol: symbol.to_string(),
+                    instrument: InstrumentType::Perp,
+                    side: Side::Buy,
+                    expected_price: buy_fill.avg_price.round_dp(6),
+                    quantity: base_qty,
+                },
+                PlannedLeg {
+                    leg_index: 1,
+                    exchange: sell_ex,
+                    symbol: symbol.to_string(),
+                    instrument: InstrumentType::Perp,
+                    side: Side::Sell,
+                    expected_price: sell_fill.avg_price.round_dp(6),
+                    quantity: base_qty,
+                },
+            ],
+            detected_at_ms: ctx.now_ms,
+        })
+    }
+
+    /// 使用实例绑定的默认或覆盖配置执行单次空间策略扫描。
     pub fn evaluate(
         &self,
         store: &MarketStore,

@@ -618,3 +618,204 @@ fn test_non_vip_ws_trade_frames_and_http_prewarm_targets() {
         .any(|u| u.ends_with("/api/v5/public/time")));
     assert!(prewarm_urls.iter().any(|u| u.ends_with("/v5/market/time")));
 }
+
+#[test]
+fn test_expanded_non_vip_algorithms_perp_spatial_maker_taker_zscore_funding_and_stable_bridge() {
+    use cex_arbitrage_worker::market::store::MarketStore;
+    use cex_arbitrage_worker::node::lease_matches_opportunity;
+    use cex_arbitrage_worker::strategy::funding::FundingRateStrategy;
+    use cex_arbitrage_worker::strategy::spatial::SpatialArbitrageStrategy;
+    use cex_arbitrage_worker::strategy::triangular::{
+        discover_cycles_from_symbols, TriangularArbitrageStrategy,
+    };
+    use cex_arbitrage_worker::types::{
+        FeedSource, FundingRateTick, OrderBookSnapshot, PlacementPolicy, PriceLevel,
+        StrategyAssignmentLease,
+    };
+
+    SpatialArbitrageStrategy::clear_perp_spread_history();
+    let mut cfg = SystemConfig::paper_sandbox_default();
+    cfg.strategies.spatial.min_net_spread_bps = dec!(1.8);
+    cfg.strategies.spatial.target_notional_usd = dec!(500);
+    cfg.strategies.spatial.symbols = vec!["ARB/USDT".to_string()];
+    let store = MarketStore::new();
+    let now = 1_752_975_000_000i64;
+
+    let mk_book = |ex, sym: &str, inst, bid, ask| OrderBookSnapshot {
+        exchange: ex,
+        symbol: sym.to_string(),
+        instrument: inst,
+        bids: vec![PriceLevel::new(bid, dec!(5000))],
+        asks: vec![PriceLevel::new(ask, dec!(5000))],
+        timestamp_ms: now,
+        sequence: 1,
+        source: FeedSource::Simulated,
+    };
+
+    // 1. Sub-Spot-Taker spread (~16 bps): Spot Taker-Taker (10+20=30 bps fees) CANNOT profit,
+    //    but Dual-Perp Spatial (5+6=11 bps) AND Lead-Lag Post-Only Maker-Taker (2+5+1.8=8.8 bps) DO!
+    store.update_book(mk_book(
+        ExchangeId::Binance,
+        "ARB/USDT",
+        InstrumentType::Perp,
+        dec!(1.0015),
+        dec!(1.0017),
+    ));
+    store.update_book(mk_book(
+        ExchangeId::Hotcoin,
+        "ARB/USDT",
+        InstrumentType::Perp,
+        dec!(0.9999),
+        dec!(1.0001),
+    ));
+
+    // Pre-warm rolling spread history around -4 bps so +14 bps spread triggers Z-Score >= 2.2
+    let baseline: Vec<rust_decimal::Decimal> = (0..16)
+        .map(|i| if i % 2 == 0 { dec!(-5.0) } else { dec!(-3.0) })
+        .collect();
+    SpatialArbitrageStrategy::seed_perp_spread_history(
+        ExchangeId::Hotcoin,
+        ExchangeId::Binance,
+        "ARB/USDT",
+        &baseline,
+        now - 60_000,
+    );
+
+    let spatial_opps = SpatialArbitrageStrategy::evaluate_with_config(
+        &cfg.strategies.spatial,
+        &store,
+        &cfg.exchanges,
+        None,
+        now,
+    );
+    assert!(
+        spatial_opps.iter().any(|o| o
+            .route_key
+            .starts_with("perp_spatial:ARB/USDT:hotcoin:binance")),
+        "Dual-Perp Spatial must capture 14 bps Perp spread where Spot Taker fails"
+    );
+    assert!(
+        spatial_opps.iter().any(|o| o
+            .route_key
+            .starts_with("maker_taker:ARB/USDT:hotcoin:binance")),
+        "Lead-Lag Maker-Taker must capture follower lag hedged on Binance Perp"
+    );
+    assert!(
+        spatial_opps
+            .iter()
+            .any(|o| o.route_key.starts_with("basis_mr:ARB/USDT:hotcoin:binance")),
+        "Perp Basis Z-Score Mean-Reversion must trigger when spread diverges >2.2 sigma from -4 bps mean"
+    );
+
+    // Verify 4D lease isolation routes perp_spatial strictly to perp_spatial_taker lease
+    let perp_lease = StrategyAssignmentLease {
+        instance_id: "obs-perp".to_string(),
+        strategy_name: "Perp Spatial".to_string(),
+        archetype_key: "perp_spatial_taker".to_string(),
+        stage_key: "shadow_paper".to_string(),
+        assigned_node_id: Some("w1".to_string()),
+        pinned_node_id: None,
+        placement_policy: PlacementPolicy::LatencyAffinity,
+        primary_venue_affinity: ExchangeId::Binance,
+        lease_epoch: 1,
+        lease_expires_at_ms: now + 30_000,
+        symbols: vec!["ARB/USDT".to_string()],
+        account_ids: Vec::new(),
+        primary_exchange: None,
+        target_exchanges: Vec::new(),
+        allowed_exchanges: vec![ExchangeId::Binance, ExchangeId::Hotcoin],
+        depth_tier_key: "l2_top5".to_string(),
+        min_net_spread_bps: dec!(1.5),
+        order_notional_usd: dec!(500),
+        enabled: true,
+    };
+    let perp_opp = spatial_opps
+        .iter()
+        .find(|o| o.route_key.starts_with("perp_spatial:"))
+        .unwrap();
+    let maker_opp = spatial_opps
+        .iter()
+        .find(|o| o.route_key.starts_with("maker_taker:"))
+        .unwrap();
+    assert!(lease_matches_opportunity(&perp_lease, perp_opp));
+    assert!(!lease_matches_opportunity(&perp_lease, maker_opp));
+
+    // 2. Cross-Venue Perp-Perp Funding Differential: Bybit -2.16 bps + Hotcoin +1.71 bps = +3.87 bps/8h
+    store.update_book(mk_book(
+        ExchangeId::Bybit,
+        "ARB/USDT",
+        InstrumentType::Perp,
+        dec!(1.0000),
+        dec!(1.0002),
+    ));
+    store.update_funding(FundingRateTick {
+        exchange: ExchangeId::Bybit,
+        symbol: "ARB/USDT".to_string(),
+        funding_rate: dec!(-0.000216),
+        mark_price: dec!(1.0001),
+        index_price: dec!(1.0000),
+        next_funding_time_ms: now + 3_600_000,
+        timestamp_ms: now,
+        source: FeedSource::Simulated,
+    });
+    store.update_funding(FundingRateTick {
+        exchange: ExchangeId::Hotcoin,
+        symbol: "ARB/USDT".to_string(),
+        funding_rate: dec!(0.000171),
+        mark_price: dec!(1.0000),
+        index_price: dec!(1.0000),
+        next_funding_time_ms: now + 3_600_000,
+        timestamp_ms: now,
+        source: FeedSource::Simulated,
+    });
+    let mut f_cfg = cfg.strategies.funding.clone();
+    f_cfg.symbols = vec!["ARB/USDT".to_string()];
+    let f_opps = FundingRateStrategy::evaluate_with_config(&f_cfg, &store, &cfg.exchanges, now);
+    let cross_f = f_opps
+        .iter()
+        .find(|o| o.route_key == "cross_funding:ARB/USDT:bybit:hotcoin")
+        .expect("Cross-Perp Funding must detect Bybit (-2.16bps) vs Hotcoin (+1.71bps) spread");
+    assert!(cross_f.annualized_yield_pct.unwrap() > dec!(40.0));
+
+    // 3. Zero/Low-Fee Stablecoin Bridge Implied FX: USDT -> USDC -> SOL -> USDT on Binance
+    let syms = vec![
+        "USDC/USDT".to_string(),
+        "SOL/USDC".to_string(),
+        "SOL/USDT".to_string(),
+    ];
+    let cycles = discover_cycles_from_symbols(&syms, &["USDT"]);
+    assert_eq!(cycles.len(), 1);
+    store.update_book(mk_book(
+        ExchangeId::Binance,
+        "USDC/USDT",
+        InstrumentType::Spot,
+        dec!(0.9999),
+        dec!(1.0000),
+    ));
+    store.update_book(mk_book(
+        ExchangeId::Binance,
+        "SOL/USDC",
+        InstrumentType::Spot,
+        dec!(149.40),
+        dec!(149.50),
+    ));
+    store.update_book(mk_book(
+        ExchangeId::Binance,
+        "SOL/USDT",
+        InstrumentType::Spot,
+        dec!(150.00),
+        dec!(150.10),
+    ));
+    let mut tri_cfg = cfg.strategies.triangular.clone();
+    tri_cfg.cycles = cycles;
+    tri_cfg.min_net_profit_bps = dec!(2.0);
+    let tri_opps =
+        TriangularArbitrageStrategy::evaluate_with_config(&tri_cfg, &store, &cfg.exchanges, now);
+    assert!(
+        tri_opps
+            .iter()
+            .any(|o| o.route_key.starts_with("stable_bridge:binance:")),
+        "Stablecoin Bridge FX must detect SOL/USDC vs SOL/USDT lag using 1 bps USDC/USDT leg fee"
+    );
+    SpatialArbitrageStrategy::clear_perp_spread_history();
+}

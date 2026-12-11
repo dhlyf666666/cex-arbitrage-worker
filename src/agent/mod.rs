@@ -296,10 +296,12 @@ pub fn apply_control_plane_sync(node: &WorkerExecutionNode, sync: &WorkerCommand
     let mut has_spatial = false;
     let mut has_funding = false;
     let mut has_tri = false;
+    let mut has_stable_bridge = false;
     let mut has_dislocation = false;
     let mut strategy_bindings: Vec<(String, Vec<String>)> = Vec::new();
     let mut leased_spatial_spread_override: Option<rust_decimal::Decimal> = None;
     let mut leased_spatial_notional_override: Option<rust_decimal::Decimal> = None;
+    let mut leased_tri_spread_override: Option<rust_decimal::Decimal> = None;
 
     for lease in &sync.assigned_leases {
         if !lease.enabled || sync.drain_requested {
@@ -310,7 +312,11 @@ pub fn apply_control_plane_sync(node: &WorkerExecutionNode, sync: &WorkerCommand
             leased_symbols.insert(sym.clone());
         }
         match lease.archetype_key.as_str() {
-            "spatial_taker_taker" | "spatial_maker_taker" | "vip_volume_rebalance_assist" => {
+            "spatial_taker_taker"
+            | "spatial_maker_taker"
+            | "perp_spatial_taker"
+            | "perp_basis_mean_reversion"
+            | "vip_volume_rebalance_assist" => {
                 has_spatial = true;
                 if lease.min_net_spread_bps > rust_decimal::Decimal::ZERO {
                     leased_spatial_spread_override = Some(
@@ -323,11 +329,29 @@ pub fn apply_control_plane_sync(node: &WorkerExecutionNode, sync: &WorkerCommand
                     leased_spatial_notional_override = Some(lease.order_notional_usd);
                 }
             }
-            "derivatives_funding_lifecycle" => {
+            "derivatives_funding_lifecycle" | "cross_perp_funding_arb" => {
                 has_funding = true;
             }
             "auto_graph_triangular" => {
                 has_tri = true;
+                if lease.min_net_spread_bps > rust_decimal::Decimal::ZERO {
+                    leased_tri_spread_override = Some(
+                        leased_tri_spread_override
+                            .map(|prev| prev.min(lease.min_net_spread_bps))
+                            .unwrap_or(lease.min_net_spread_bps),
+                    );
+                }
+            }
+            "stablecoin_bridge_fx" => {
+                has_tri = true;
+                has_stable_bridge = true;
+                if lease.min_net_spread_bps > rust_decimal::Decimal::ZERO {
+                    leased_tri_spread_override = Some(
+                        leased_tri_spread_override
+                            .map(|prev| prev.min(lease.min_net_spread_bps))
+                            .unwrap_or(lease.min_net_spread_bps),
+                    );
+                }
             }
             "dislocation_wick_sniper" => {
                 has_dislocation = true;
@@ -340,11 +364,19 @@ pub fn apply_control_plane_sync(node: &WorkerExecutionNode, sync: &WorkerCommand
 
     let quota = sync.risk_quota.clone();
     let rt_opt = sync.runtime_config.clone();
+    if has_tri {
+        leased_symbols.insert("ETH/BTC".to_string());
+    }
+    if has_stable_bridge {
+        leased_symbols.insert("USDC/USDT".to_string());
+        leased_symbols.insert("FDUSD/USDT".to_string());
+    }
     let mut active_syms_vec: Vec<String> = leased_symbols.into_iter().collect();
     active_syms_vec.sort();
-    if has_tri && !active_syms_vec.contains(&"ETH/BTC".to_string()) {
-        active_syms_vec.push("ETH/BTC".to_string());
-    }
+    let discovered_cycles = crate::strategy::triangular::discover_cycles_from_symbols(
+        &active_syms_vec,
+        &["USDT", "USDC", "FDUSD"],
+    );
 
     let _ = node.config_mgr.update_with(false, |cfg| {
         if !active_syms_vec.is_empty() {
@@ -356,6 +388,9 @@ pub fn apply_control_plane_sync(node: &WorkerExecutionNode, sync: &WorkerCommand
                 .collect();
             cfg.strategies.funding.symbols = cfg.strategies.spatial.symbols.clone();
             cfg.strategies.dislocation.symbols = cfg.strategies.spatial.symbols.clone();
+        }
+        if !discovered_cycles.is_empty() {
+            cfg.strategies.triangular.cycles = discovered_cycles.clone();
         }
         cfg.strategies.spatial.enabled = has_spatial;
         cfg.strategies.funding.enabled = has_funding;
@@ -398,6 +433,9 @@ pub fn apply_control_plane_sync(node: &WorkerExecutionNode, sync: &WorkerCommand
             }
             if let Some(nt) = leased_spatial_notional_override {
                 cfg.strategies.spatial.target_notional_usd = nt;
+            }
+            if let Some(tsp) = leased_tri_spread_override {
+                cfg.strategies.triangular.min_net_profit_bps = tsp;
             }
         }
 

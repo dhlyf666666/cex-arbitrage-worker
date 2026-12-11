@@ -28,7 +28,94 @@ use crate::positions::PositionManager;
 use crate::risk::RiskEngine;
 use crate::runtime::ClusterRuntime;
 use crate::strategy::StrategyEngine;
-use crate::types::{ExecutionStatus, NodeRole, StrategyAssignmentLease, StrategyKind};
+use crate::types::{
+    cross_exchange_legs_match_roles, ArbitrageOpportunity, ExecutionStatus, NodeRole,
+    StrategyAssignmentLease, StrategyKind,
+};
+
+/// 校验分布式租约是否与候选套利信号在「具体算法前缀 × 交易币对 × 交易所角色 × 净利门槛」四维完全匹配。
+pub fn lease_matches_opportunity(
+    lease: &StrategyAssignmentLease,
+    opp: &ArbitrageOpportunity,
+) -> bool {
+    if !lease.enabled {
+        return false;
+    }
+    let rk = opp.route_key.as_str();
+    let arch_matches = match opp.strategy {
+        StrategyKind::Spatial => match lease.archetype_key.as_str() {
+            "spatial_taker_taker" => {
+                !rk.starts_with("maker_taker:")
+                    && !rk.starts_with("perp_spatial:")
+                    && !rk.starts_with("basis_mr:")
+            }
+            "spatial_maker_taker" => rk.starts_with("maker_taker:") || rk.starts_with("spatial:"),
+            "perp_spatial_taker" => rk.starts_with("perp_spatial:"),
+            "perp_basis_mean_reversion" => rk.starts_with("basis_mr:"),
+            "vip_volume_rebalance_assist" => {
+                !rk.starts_with("maker_taker:") && !rk.starts_with("basis_mr:")
+            }
+            _ => false,
+        },
+        StrategyKind::FundingRate => match lease.archetype_key.as_str() {
+            "derivatives_funding_lifecycle" => !rk.starts_with("cross_funding:"),
+            "cross_perp_funding_arb" => rk.starts_with("cross_funding:"),
+            _ => false,
+        },
+        StrategyKind::Triangular => match lease.archetype_key.as_str() {
+            "auto_graph_triangular" => !rk.starts_with("stable_bridge:"),
+            "stablecoin_bridge_fx" => rk.starts_with("stable_bridge:"),
+            _ => false,
+        },
+        StrategyKind::Dislocation => lease.archetype_key == "dislocation_wick_sniper",
+    };
+    if !arch_matches {
+        return false;
+    }
+
+    let sym_matches = if opp.strategy == StrategyKind::Triangular {
+        opp.legs.iter().any(|l| lease.symbols.contains(&l.symbol))
+    } else {
+        opp.legs
+            .first()
+            .is_some_and(|l| lease.symbols.contains(&l.symbol))
+    };
+    if !sym_matches {
+        return false;
+    }
+
+    if let Some(primary_ex) = lease.primary_exchange {
+        let enforce_roles = !lease.target_exchanges.is_empty()
+            && matches!(
+                lease.archetype_key.as_str(),
+                "spatial_taker_taker"
+                    | "spatial_maker_taker"
+                    | "vip_volume_rebalance_assist"
+                    | "dislocation_wick_sniper"
+            );
+        if enforce_roles
+            && !cross_exchange_legs_match_roles(
+                &lease.archetype_key,
+                opp,
+                primary_ex,
+                &lease.target_exchanges,
+            )
+        {
+            return false;
+        }
+    }
+
+    if !lease.allowed_exchanges.is_empty()
+        && !opp
+            .legs
+            .iter()
+            .all(|leg| lease.allowed_exchanges.contains(&leg.exchange))
+    {
+        return false;
+    }
+
+    opp.strategy == StrategyKind::FundingRate || opp.net_edge_bps >= lease.min_net_spread_bps
+}
 
 /// High-Frequency Multi-Shard Execution Node (`arb-worker`).
 /// Runs direct exchange WebSocket feeds -> O(1) InvertedSymbolIndex -> ConflatingShardMailboxes
@@ -249,7 +336,7 @@ impl WorkerExecutionNode {
 
         let active_leases_opt = self.leased_instances.read().clone();
         if let Some(ref leases) = active_leases_opt {
-            opps.retain(|o| leases.iter().any(|l| l.matches_opportunity(o)));
+            opps.retain(|o| leases.iter().any(|l| lease_matches_opportunity(l, o)));
         }
 
         // 在分布式集群租约模式下，对同一路由窗口（1.5s）内无显著价差扩大（<0.5bps）的重复 Tick 信号去重，避免刷爆遥测队列
@@ -274,7 +361,7 @@ impl WorkerExecutionNode {
 
         self.opportunities_detected
             .fetch_add(opps.len() as u64, Ordering::Relaxed);
-        for opp in opps.iter().take(4) {
+        for opp in opps.iter().take(8) {
             info!(
                 strategy = ?opp.strategy,
                 route = %opp.route_key,
@@ -292,7 +379,7 @@ impl WorkerExecutionNode {
         for mut opp in opps.into_iter().take(2) {
             if let Some(ref leases) = active_leases_opt {
                 let live_lease = leases.iter().find(|l| {
-                    l.matches_opportunity(&opp)
+                    lease_matches_opportunity(l, &opp)
                         && matches!(l.stage_key.as_str(), "canary_live" | "production_live")
                 });
                 let Some(lease) = live_lease else {
