@@ -57,6 +57,7 @@ pub fn lease_matches_opportunity(
             "perp_spatial_taker" => rk.starts_with("perp_spatial:"),
             "perp_basis_mean_reversion" => rk.starts_with("basis_mr:"),
             "quant_xs_momentum" => rk.starts_with("quant_xs:"),
+            "quant_ml_gbdt" => rk.starts_with("quant_ml:"),
             "vip_volume_rebalance_assist" => {
                 !rk.starts_with("maker_taker:")
                     && !rk.starts_with("basis_mr:")
@@ -227,6 +228,10 @@ impl WorkerExecutionNode {
         let ticks_processed = Arc::new(AtomicU64::new(0));
         store.attach_direct_router(cluster.clone(), Arc::clone(&ticks_processed));
 
+        let quant_engine = QuantAlphaEngine::new();
+        let feature_collector = QuantFeatureCollector::from_env();
+        quant_engine.bind_auto_trainer(feature_collector.auto_trainer().clone());
+
         Self {
             config_mgr,
             credential_vault,
@@ -241,8 +246,8 @@ impl WorkerExecutionNode {
             position_mgr: PositionManager::new_in_memory(),
             oms: OmsAccountingEngine::new(),
             sim_controller: SimulationController::new(),
-            quant_engine: QuantAlphaEngine::new(),
-            feature_collector: QuantFeatureCollector::from_env(),
+            quant_engine,
+            feature_collector,
             cluster,
             fencer: LeaseFencer::new(),
             outbox: ResilientOutbox::new(512),
@@ -304,13 +309,26 @@ impl WorkerExecutionNode {
         self.active_ws_streams.load(Ordering::Relaxed)
     }
 
-    /// 返回当前嵌入式列式 Parquet 特征库落盘状态与三套规则量化策略实盘模拟验真战绩。
+    /// 返回当前嵌入式列式 Parquet 特征库落盘状态、GBDT 自动训练状态与四套量化策略实盘模拟验真战绩。
     pub fn feature_store_status(&self) -> FeatureStoreStatusSnapshot {
         let now_ms = Utc::now().timestamp_millis();
         let (tracked, paper_stats) = self
             .quant_engine
             .paper_verification_snapshot(&self.store, now_ms);
         self.feature_collector.status_snapshot(tracked, paper_stats)
+    }
+
+    /// 在后台独立低优线程立即强制刷盘并执行一次 GBDT 模型训练与样本外门禁热加载。
+    pub fn spawn_manual_quant_retrain(&self) {
+        let collector = self.feature_collector.clone();
+        let now_ms = Utc::now().timestamp_millis();
+        let _ = std::thread::Builder::new()
+            .name("worker-manual-gbdt".to_string())
+            .spawn(move || {
+                if let Err(err) = collector.trigger_manual_retrain(now_ms) {
+                    tracing::warn!(error = %err, "工作节点手动触发 GBDT 重训未完成");
+                }
+            });
     }
 
     pub fn rebuild_shard_index(
@@ -393,7 +411,9 @@ impl WorkerExecutionNode {
             opps.retain(|o| {
                 let (win_ms, jump_bps) = if o.route_key.starts_with("quant_xs:") {
                     (180_000i64, dec!(4.0))
-                } else if o.route_key.starts_with("quant_breakout:") {
+                } else if o.route_key.starts_with("quant_breakout:")
+                    || o.route_key.starts_with("quant_ml:")
+                {
                     (60_000i64, dec!(3.5))
                 } else if o.route_key.starts_with("quant_obi:") {
                     (20_000i64, dec!(2.5))

@@ -1,4 +1,5 @@
 pub mod feature_store;
+pub mod ml_trainer;
 pub mod parquet_writer;
 pub mod strategy;
 
@@ -10,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::ExchangesConfig;
 use crate::market::store::MarketStore;
+use crate::quant::ml_trainer::MlAutoTrainStatusSnapshot;
 use crate::quant::parquet_writer::ParquetFileEntry;
 use crate::types::{ExchangeId, InstrumentType, OrderBookSnapshot};
 
@@ -61,6 +63,8 @@ pub struct FeatureStoreStatusSnapshot {
     pub last_flush_at_ms: Option<i64>,
     pub files: Vec<ParquetFileEntry>,
     pub quant_paper_stats: Vec<QuantPaperStrategyStat>,
+    #[serde(default)]
+    pub ml_auto_train: MlAutoTrainStatusSnapshot,
 }
 
 /// 单币种在 `t0` 时刻提取的标准化量化特征与可执行买卖盘口快照。

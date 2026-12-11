@@ -498,6 +498,14 @@ pub fn apply_control_plane_sync(node: &WorkerExecutionNode, sync: &WorkerCommand
         || sync.assigned_leases.is_empty();
     node.set_paused(should_pause);
 
+    if sync
+        .pending_sim_scenarios
+        .iter()
+        .any(|s| s == "retrain_quant_ml")
+    {
+        node.spawn_manual_quant_retrain();
+    }
+
     if !should_pause && !sync.pending_sim_scenarios.is_empty() {
         node.risk_engine.clear_cooldown();
         for sc in &sync.pending_sim_scenarios {

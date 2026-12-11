@@ -9,6 +9,9 @@ use uuid::Uuid;
 
 use crate::config::ExchangesConfig;
 use crate::market::store::MarketStore;
+use crate::quant::ml_trainer::{
+    extract_ml_features_from_snapshot, QuantAutoTrainer, QuantGbdtModel,
+};
 use crate::quant::{
     QuantPaperStrategyStat, RollingFeatureTracker, SymbolFeatureSnapshot,
     FEATURE_SAMPLE_INTERVAL_MS, LABEL_HORIZON_15M_MS, LABEL_HORIZON_5M_MS,
@@ -28,6 +31,8 @@ const BREAKOUT_MIN_5M_MOVE_BPS: f32 = 18.0;
 const BREAKOUT_OBI_CONFIRM: f32 = 0.14;
 const BREAKOUT_MAX_CROWDED_FUNDING_BPS: f32 = 5.0;
 const BREAKOUT_MIN_NET_BPS: f32 = 8.0;
+const ML_MAX_SIGNALS_PER_CYCLE: usize = 2;
+const ML_MIN_NET_FLOOR_BPS: f32 = 4.0;
 const MAX_OPEN_PAPER_TICKETS: usize = 512;
 
 struct PaperMarkoutTicket {
@@ -53,6 +58,7 @@ struct QuantEngineInner {
     last_eval_ms: i64,
     open_tickets: VecDeque<PaperMarkoutTicket>,
     ledgers: HashMap<&'static str, PaperAlgoLedger>,
+    ml_trainer: Option<QuantAutoTrainer>,
 }
 
 /// 基于多交易所实时滚动行情特征评估三套非 VIP 规则量化策略信号，并在持仓窗口到期时按真实盘口结算扣费模拟战绩。
@@ -85,8 +91,14 @@ impl QuantAlphaEngine {
                 last_eval_ms: 0,
                 open_tickets: VecDeque::with_capacity(128),
                 ledgers: HashMap::new(),
+                ml_trainer: None,
             })),
         }
+    }
+
+    /// 绑定自动机器学习训练器句柄，使后续每个 15s 评估周期自动使用最新通过门禁的 GBDT 模型推理发单。
+    pub fn bind_auto_trainer(&self, trainer: QuantAutoTrainer) {
+        self.inner.lock().ml_trainer = Some(trainer);
     }
 
     /// 按 15 秒标准步进推进滚动特征窗口、结算到期模拟盘仓位，并返回最新特征切片与触发的规则量化信号。
@@ -125,6 +137,9 @@ impl QuantAlphaEngine {
             if let Some(brk_opp) = evaluate_volatility_breakout(snap, now_ms) {
                 signals.push(brk_opp);
             }
+        }
+        if let Some(active_ml) = g.ml_trainer.as_ref().and_then(|t| t.active_model()) {
+            signals.extend(evaluate_gbdt_ml_signals(&snapshots, &active_ml, now_ms));
         }
         Some((snapshots, signals))
     }
@@ -183,6 +198,12 @@ impl QuantAlphaEngine {
                 "quant_breakout",
                 "量化-波动率突破共振 CTA",
                 "Quant Volatility Breakout",
+                (self.horizon_trend_ms / 1000) as u64,
+            ),
+            (
+                "quant_ml",
+                "量化-机器学习自进化 GBDT",
+                "Quant Self-Evolving GBDT",
                 (self.horizon_trend_ms / 1000) as u64,
             ),
         ];
@@ -261,6 +282,8 @@ fn classify_quant_algo_key(route_key: &str) -> Option<&'static str> {
         Some("quant_obi")
     } else if route_key.starts_with("quant_breakout:") {
         Some("quant_breakout")
+    } else if route_key.starts_with("quant_ml:") {
+        Some("quant_ml")
     } else {
         None
     }
@@ -534,6 +557,93 @@ fn evaluate_volatility_breakout(
         }],
         detected_at_ms: now_ms,
     })
+}
+
+/// 机器学习自进化策略 4 (`quant_ml:`): 使用通过样本外门禁热加载的直方图 GBDT 模型直接预测 15m 扣费净收益。
+fn evaluate_gbdt_ml_signals(
+    snapshots: &[SymbolFeatureSnapshot],
+    model: &QuantGbdtModel,
+    now_ms: i64,
+) -> Vec<ArbitrageOpportunity> {
+    let min_thr = model.entry_threshold_bps.max(ML_MIN_NET_FLOOR_BPS);
+    let mut ranked: Vec<(&SymbolFeatureSnapshot, Side, f32)> = Vec::new();
+    for s in snapshots {
+        if s.bars_count < MIN_WARM_BARS_FOR_SIGNALS || s.best_ask <= 0.0 || s.best_bid <= 0.0 {
+            continue;
+        }
+        let feats = extract_ml_features_from_snapshot(s);
+        let pred_long = model.predict_long_bps(&feats);
+        let pred_short = model.predict_short_bps(&feats);
+        if pred_long >= min_thr && pred_long >= pred_short {
+            ranked.push((s, Side::Buy, pred_long));
+        } else if pred_short >= min_thr && pred_short > pred_long {
+            ranked.push((s, Side::Sell, pred_short));
+        }
+    }
+    ranked.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+
+    ranked
+        .into_iter()
+        .take(ML_MAX_SIGNALS_PER_CYCLE)
+        .map(|(s, side, pred_net_bps)| build_ml_opportunity(s, side, pred_net_bps, model, now_ms))
+        .collect()
+}
+
+fn build_ml_opportunity(
+    s: &SymbolFeatureSnapshot,
+    side: Side,
+    pred_net_bps: f32,
+    model: &QuantGbdtModel,
+    now_ms: i64,
+) -> ArbitrageOpportunity {
+    let (dir_key, dir_zh, entry_px) = match side {
+        Side::Buy => ("long", "GBDT预测做多", s.best_ask),
+        Side::Sell => ("short", "GBDT预测做空", s.best_bid),
+    };
+    let net_bps = pred_net_bps.clamp(ML_MIN_NET_FLOOR_BPS, 160.0);
+    let cost_bps = 2.0 * s.perp_taker_fee_bps + s.spread_bps;
+    let gross_bps = net_bps + cost_bps;
+    let qty = f64_to_dec(DEFAULT_QUANT_NOTIONAL_USD / entry_px, 6);
+    let profit_usd = f64_to_dec(
+        DEFAULT_QUANT_NOTIONAL_USD * ((net_bps as f64) / 10_000.0),
+        4,
+    );
+    ArbitrageOpportunity {
+        id: Uuid::new_v4(),
+        strategy: StrategyKind::Spatial,
+        route_key: format!(
+            "quant_ml:{}:{}:{}",
+            s.symbol,
+            s.primary_exchange.as_str(),
+            dir_key
+        ),
+        summary: format!(
+            "[GBDT v{}] {} {} {} @ {:.4} (样本外胜率 {:.1}% => 预测扣费净利 +{:.2} bps)",
+            model.generation,
+            s.symbol,
+            s.primary_exchange,
+            dir_zh,
+            entry_px,
+            model.oos_win_rate_pct,
+            net_bps
+        ),
+        gross_edge_bps: f64_to_dec(gross_bps as f64, 2),
+        estimated_fees_bps: f64_to_dec(cost_bps as f64, 2),
+        net_edge_bps: f64_to_dec(net_bps as f64, 2),
+        notional_usd: f64_to_dec(DEFAULT_QUANT_NOTIONAL_USD, 2),
+        expected_profit_usd: profit_usd,
+        annualized_yield_pct: None,
+        legs: vec![PlannedLeg {
+            leg_index: 0,
+            exchange: s.primary_exchange,
+            symbol: s.symbol.clone(),
+            instrument: InstrumentType::Perp,
+            side,
+            expected_price: f64_to_dec(entry_px, 6),
+            quantity: qty,
+        }],
+        detected_at_ms: now_ms,
+    }
 }
 
 fn decimal_to_f64(d: Decimal) -> f64 {

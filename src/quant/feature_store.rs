@@ -9,6 +9,7 @@ use chrono::{TimeZone, Utc};
 use parking_lot::Mutex;
 use tracing::warn;
 
+use crate::quant::ml_trainer::{MlAutoTrainStatusSnapshot, QuantAutoTrainer, QuantGbdtModel};
 use crate::quant::parquet_writer::{
     append_rows_to_daily_parquet, scan_and_prune_parquet_dir, ActiveParquetDayCursor,
     LabeledFeatureRow, ParquetFileEntry, FEATURE_COLUMNS,
@@ -53,6 +54,7 @@ pub struct QuantFeatureCollector {
     horizon_5m_ms: i64,
     horizon_15m_ms: i64,
     session_tag: u64,
+    auto_trainer: QuantAutoTrainer,
     inner: Arc<Mutex<CollectorInner>>,
 }
 
@@ -95,25 +97,32 @@ impl QuantFeatureCollector {
         horizon_15m_ms: i64,
     ) -> Self {
         let now_ms = Utc::now().timestamp_millis();
-        let (files, total_disk_bytes, existing_rows) = if enabled {
+        let resolved_dir = if enabled {
             let _ = fs::create_dir_all(&storage_dir);
-            scan_and_prune_parquet_dir(&storage_dir, retention_days, now_ms)
+            fs::canonicalize(&storage_dir).unwrap_or(storage_dir)
+        } else {
+            storage_dir
+        };
+        let (files, total_disk_bytes, existing_rows) = if enabled {
+            scan_and_prune_parquet_dir(&resolved_dir, retention_days, now_ms)
         } else {
             (Vec::new(), 0, 0)
         };
         let h15 = horizon_15m_ms.max(300);
         let h5 = (h15 / 3).max(100);
         let h1 = (h15 / 15).max(50);
+        let auto_trainer = QuantAutoTrainer::from_env(resolved_dir.clone());
 
         Self {
             enabled,
-            storage_dir,
+            storage_dir: resolved_dir,
             retention_days: retention_days.max(3),
             flush_batch_rows: flush_batch_rows.max(1),
             horizon_1m_ms: h1,
             horizon_5m_ms: h5,
             horizon_15m_ms: h15,
             session_tag: (now_ms.max(0) as u64) / 1000,
+            auto_trainer,
             inner: Arc::new(Mutex::new(CollectorInner {
                 pending: VecDeque::with_capacity(2048),
                 ready_rows: Vec::with_capacity(flush_batch_rows.max(32)),
@@ -125,6 +134,28 @@ impl QuantFeatureCollector {
                 last_flush_attempt_ms: now_ms,
             })),
         }
+    }
+
+    /// 替换为自定义门禁阈值的自动训练器（用于集成测试注入短窗口参数）。
+    pub fn with_auto_trainer(mut self, trainer: QuantAutoTrainer) -> Self {
+        self.auto_trainer = trainer;
+        self
+    }
+
+    /// 返回关联的自动机器学习训练器句柄。
+    pub fn auto_trainer(&self) -> &QuantAutoTrainer {
+        &self.auto_trainer
+    }
+
+    /// 获取当前已通过样本外门禁并热加载生效的 GBDT 模型。
+    pub fn active_ml_model(&self) -> Option<Arc<QuantGbdtModel>> {
+        self.auto_trainer.active_model()
+    }
+
+    /// 强制刷写待落盘样本并立即执行一轮同步 GBDT 训练与样本外门禁校验。
+    pub fn trigger_manual_retrain(&self, now_ms: i64) -> Result<MlAutoTrainStatusSnapshot> {
+        let _ = self.force_flush(now_ms);
+        self.auto_trainer.run_training_sync(now_ms)
     }
 
     /// 接收新一轮全币池特征快照：结算已到期的 `1m / 5m / 15m` 远期标签，将新快照入队并在满批时刷写 Parquet。
@@ -159,8 +190,14 @@ impl QuantFeatureCollector {
         };
 
         if let Some(rows) = batch_to_write {
-            if let Err(err) = self.write_parquet_batch(&rows, now_ms) {
-                warn!(error = %err, rows = rows.len(), "刷写列式 Parquet 量化特征样本失败");
+            match self.write_parquet_batch(&rows, now_ms) {
+                Ok(flushed_total) => {
+                    self.auto_trainer
+                        .maybe_schedule_background_train(flushed_total, now_ms);
+                }
+                Err(err) => {
+                    warn!(error = %err, rows = rows.len(), "刷写列式 Parquet 量化特征样本失败");
+                }
             }
         }
     }
@@ -176,7 +213,9 @@ impl QuantFeatureCollector {
             std::mem::take(&mut g.ready_rows)
         };
         let count = rows.len();
-        self.write_parquet_batch(&rows, now_ms)?;
+        let flushed_total = self.write_parquet_batch(&rows, now_ms)?;
+        self.auto_trainer
+            .maybe_schedule_background_train(flushed_total, now_ms);
         Ok(count)
     }
 
@@ -188,6 +227,7 @@ impl QuantFeatureCollector {
     ) -> FeatureStoreStatusSnapshot {
         let g = self.inner.lock();
         let latest_file_name = g.files.first().map(|f| f.file_name.clone());
+        let ml_auto_train = self.auto_trainer.status_snapshot(g.flushed_rows_total);
         FeatureStoreStatusSnapshot {
             enabled: self.enabled,
             storage_dir: self.storage_dir.to_string_lossy().to_string(),
@@ -203,6 +243,7 @@ impl QuantFeatureCollector {
             last_flush_at_ms: g.last_flush_at_ms,
             files: g.files.clone(),
             quant_paper_stats,
+            ml_auto_train,
         }
     }
 
@@ -253,7 +294,7 @@ impl QuantFeatureCollector {
         g.pending = remaining;
     }
 
-    fn write_parquet_batch(&self, rows: &[LabeledFeatureRow], now_ms: i64) -> Result<()> {
+    fn write_parquet_batch(&self, rows: &[LabeledFeatureRow], now_ms: i64) -> Result<u64> {
         let day_key = Utc
             .timestamp_millis_opt(now_ms)
             .single()
@@ -274,7 +315,7 @@ impl QuantFeatureCollector {
         g.total_disk_bytes = total_bytes;
         g.flushed_rows_total = total_rows;
         g.last_flush_at_ms = Some(now_ms);
-        Ok(())
+        Ok(total_rows)
     }
 }
 

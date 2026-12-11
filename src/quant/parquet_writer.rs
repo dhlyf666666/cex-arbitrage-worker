@@ -471,14 +471,80 @@ fn write_string(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(s.as_bytes());
 }
 
-/// 校验 Parquet 文件尾部 `PAR1` 魔数并从 Compact Thrift `FileMetaData` 快速解析总行数与 RowGroup 数。
-pub fn inspect_parquet_file_rows(path: &Path) -> Result<(u64, usize)> {
-    let mut f = File::open(path)?;
+/// 参与线上 GBDT 自进化训练的无量纲微观结构与跨所特征维度数（排除绝对价格列以跨币种泛化）。
+pub const ML_FEATURE_COUNT: usize = 17;
+
+/// 紧凑定长训练样本（每条仅 88 字节，加载 6 万条样本仅占约 5.2 MB 内存）。
+#[derive(Debug, Clone, Copy)]
+pub struct CompactTrainingSample {
+    pub timestamp_ms: i64,
+    pub features: [f32; ML_FEATURE_COUNT],
+    pub net_long_15m_bps: f32,
+    pub net_short_15m_bps: f32,
+}
+
+#[derive(Default, Clone, Copy)]
+struct ColumnChunkSpan {
+    num_values: usize,
+    total_comp: usize,
+    data_page_offset: u64,
+}
+
+/// 按列投影流式读取单个 Snappy Parquet 特征文件，仅解压训练所需的 17 个无量纲特征列、时间戳与多空扣费净收益标签。
+pub fn read_parquet_compact_samples(path: &Path) -> Result<Vec<CompactTrainingSample>> {
+    let mut file = File::open(path)
+        .with_context(|| format!("open parquet training file {}", path.display()))?;
+    let footer = read_verified_footer_bytes(&mut file)?;
+    let row_group_spans = parse_footer_column_spans(&footer)?;
+
+    let mut out = Vec::new();
+    let mut decoder = snap::raw::Decoder::new();
+    for rg_cols in row_group_spans {
+        if rg_cols.len() < FEATURE_COLUMNS.len() {
+            continue;
+        }
+        let n = rg_cols[0].num_values;
+        if n == 0 {
+            continue;
+        }
+        let ts_col = decode_i64_column(&mut file, &mut decoder, rg_cols[0])?;
+        let mut feat_cols: Vec<Vec<f32>> = Vec::with_capacity(ML_FEATURE_COUNT);
+        for &col_span in &rg_cols[4..=20] {
+            feat_cols.push(decode_f32_column(&mut file, &mut decoder, col_span)?);
+        }
+        let long_col = decode_f32_column(&mut file, &mut decoder, rg_cols[24])?;
+        let short_col = decode_f32_column(&mut file, &mut decoder, rg_cols[25])?;
+
+        out.reserve(n);
+        for row_i in 0..n {
+            let mut feats = [0.0f32; ML_FEATURE_COUNT];
+            for (f_i, col_vals) in feat_cols.iter().enumerate() {
+                let v = col_vals.get(row_i).copied().unwrap_or(0.0);
+                feats[f_i] = if v.is_finite() { v } else { 0.0 };
+            }
+            let nl = long_col.get(row_i).copied().unwrap_or(0.0);
+            let ns = short_col.get(row_i).copied().unwrap_or(0.0);
+            if !nl.is_finite() || !ns.is_finite() {
+                continue;
+            }
+            out.push(CompactTrainingSample {
+                timestamp_ms: ts_col.get(row_i).copied().unwrap_or(0),
+                features: feats,
+                net_long_15m_bps: nl,
+                net_short_15m_bps: ns,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn read_verified_footer_bytes(f: &mut File) -> Result<Vec<u8>> {
     let file_len = f.metadata()?.len();
     if file_len < 16 {
         bail!("parquet file too small");
     }
     let mut head = [0u8; 4];
+    f.seek(SeekFrom::Start(0))?;
     f.read_exact(&mut head)?;
     if &head != PARQUET_MAGIC {
         bail!("invalid leading PAR1 magic");
@@ -496,6 +562,204 @@ pub fn inspect_parquet_file_rows(path: &Path) -> Result<(u64, usize)> {
     f.seek(SeekFrom::End(-8 - (footer_len as i64)))?;
     let mut footer = vec![0u8; footer_len as usize];
     f.read_exact(&mut footer)?;
+    Ok(footer)
+}
+
+fn parse_footer_column_spans(footer: &[u8]) -> Result<Vec<Vec<ColumnChunkSpan>>> {
+    let mut pos = 0usize;
+    let mut prev_id = 0i16;
+    let mut groups = Vec::new();
+    while pos < footer.len() {
+        let hdr = footer[pos];
+        pos += 1;
+        if hdr == CT_STOP {
+            break;
+        }
+        let field_id = decode_field_id(footer, &mut pos, &mut prev_id, hdr)?;
+        let ctype = hdr & 0x0F;
+        if field_id == 4 && ctype == CT_LIST {
+            let rg_cnt = read_list_count(footer, &mut pos)?;
+            groups.reserve(rg_cnt);
+            for _ in 0..rg_cnt {
+                groups.push(parse_single_row_group_spans(footer, &mut pos)?);
+            }
+        } else {
+            skip_compact_value(footer, &mut pos, ctype)?;
+        }
+    }
+    Ok(groups)
+}
+
+fn parse_single_row_group_spans(footer: &[u8], pos: &mut usize) -> Result<Vec<ColumnChunkSpan>> {
+    let mut prev_id = 0i16;
+    let mut cols = Vec::new();
+    while *pos < footer.len() {
+        let hdr = footer[*pos];
+        *pos += 1;
+        if hdr == CT_STOP {
+            break;
+        }
+        let field_id = decode_field_id(footer, pos, &mut prev_id, hdr)?;
+        let ctype = hdr & 0x0F;
+        if field_id == 1 && ctype == CT_LIST {
+            let col_cnt = read_list_count(footer, pos)?;
+            cols.reserve(col_cnt);
+            for _ in 0..col_cnt {
+                cols.push(parse_column_chunk_span(footer, pos)?);
+            }
+        } else {
+            skip_compact_value(footer, pos, ctype)?;
+        }
+    }
+    Ok(cols)
+}
+
+fn parse_column_chunk_span(footer: &[u8], pos: &mut usize) -> Result<ColumnChunkSpan> {
+    let mut prev_id = 0i16;
+    let mut span = ColumnChunkSpan::default();
+    while *pos < footer.len() {
+        let hdr = footer[*pos];
+        *pos += 1;
+        if hdr == CT_STOP {
+            break;
+        }
+        let field_id = decode_field_id(footer, pos, &mut prev_id, hdr)?;
+        let ctype = hdr & 0x0F;
+        if field_id == 3 && ctype == CT_STRUCT {
+            let mut m_prev = 0i16;
+            while *pos < footer.len() {
+                let mh = footer[*pos];
+                *pos += 1;
+                if mh == CT_STOP {
+                    break;
+                }
+                let mf_id = decode_field_id(footer, pos, &mut m_prev, mh)?;
+                let mc = mh & 0x0F;
+                match (mf_id, mc) {
+                    (5, CT_I64) => span.num_values = read_zigzag_i64(footer, pos)?.max(0) as usize,
+                    (7, CT_I64) => span.total_comp = read_zigzag_i64(footer, pos)?.max(0) as usize,
+                    (9, CT_I64) => {
+                        span.data_page_offset = read_zigzag_i64(footer, pos)?.max(0) as u64
+                    }
+                    _ => skip_compact_value(footer, pos, mc)?,
+                }
+            }
+        } else {
+            skip_compact_value(footer, pos, ctype)?;
+        }
+    }
+    Ok(span)
+}
+
+fn decode_snappy_page_payload(
+    file: &mut File,
+    decoder: &mut snap::raw::Decoder,
+    span: ColumnChunkSpan,
+) -> Result<Vec<u8>> {
+    if span.total_comp == 0 {
+        bail!("empty column chunk");
+    }
+    file.seek(SeekFrom::Start(span.data_page_offset))?;
+    let mut chunk_buf = vec![0u8; span.total_comp];
+    file.read_exact(&mut chunk_buf)?;
+
+    let mut pos = 0usize;
+    let mut prev_id = 0i16;
+    let mut comp_size = 0usize;
+    while pos < chunk_buf.len() {
+        let hdr = chunk_buf[pos];
+        pos += 1;
+        if hdr == CT_STOP {
+            break;
+        }
+        let field_id = decode_field_id(&chunk_buf, &mut pos, &mut prev_id, hdr)?;
+        let ctype = hdr & 0x0F;
+        if field_id == 3 && ctype == CT_I32 {
+            comp_size = read_zigzag_i32(&chunk_buf, &mut pos)?.max(0) as usize;
+        } else {
+            skip_compact_value(&chunk_buf, &mut pos, ctype)?;
+        }
+    }
+    let end = (pos + comp_size).min(chunk_buf.len());
+    decoder
+        .decompress_vec(&chunk_buf[pos..end])
+        .context("snappy decompress parquet column page")
+}
+
+fn decode_i64_column(
+    file: &mut File,
+    decoder: &mut snap::raw::Decoder,
+    span: ColumnChunkSpan,
+) -> Result<Vec<i64>> {
+    let raw = decode_snappy_page_payload(file, decoder, span)?;
+    let cnt = span.num_values.min(raw.len() / 8);
+    let mut out = Vec::with_capacity(cnt);
+    for i in 0..cnt {
+        let off = i * 8;
+        let mut arr = [0u8; 8];
+        arr.copy_from_slice(&raw[off..off + 8]);
+        out.push(i64::from_le_bytes(arr));
+    }
+    Ok(out)
+}
+
+fn decode_f32_column(
+    file: &mut File,
+    decoder: &mut snap::raw::Decoder,
+    span: ColumnChunkSpan,
+) -> Result<Vec<f32>> {
+    let raw = decode_snappy_page_payload(file, decoder, span)?;
+    let cnt = span.num_values.min(raw.len() / 4);
+    let mut out = Vec::with_capacity(cnt);
+    for i in 0..cnt {
+        let off = i * 4;
+        let mut arr = [0u8; 4];
+        arr.copy_from_slice(&raw[off..off + 4]);
+        out.push(f32::from_le_bytes(arr));
+    }
+    Ok(out)
+}
+
+fn decode_field_id(buf: &[u8], pos: &mut usize, prev_id: &mut i16, hdr: u8) -> Result<i16> {
+    let delta = (hdr >> 4) as i16;
+    let field_id = if delta == 0 {
+        let zz = read_uvarint(buf, pos)? as u16;
+        ((zz >> 1) as i16) ^ (-((zz & 1) as i16))
+    } else {
+        *prev_id + delta
+    };
+    *prev_id = field_id;
+    Ok(field_id)
+}
+
+fn read_list_count(buf: &[u8], pos: &mut usize) -> Result<usize> {
+    if *pos >= buf.len() {
+        bail!("unexpected eof in list header");
+    }
+    let lh = buf[*pos];
+    *pos += 1;
+    let cnt = (lh >> 4) as usize;
+    if cnt < 15 {
+        Ok(cnt)
+    } else {
+        Ok(read_uvarint(buf, pos)? as usize)
+    }
+}
+
+fn read_zigzag_i32(buf: &[u8], pos: &mut usize) -> Result<i32> {
+    let zz = read_uvarint(buf, pos)? as u32;
+    Ok(((zz >> 1) as i32) ^ (-((zz & 1) as i32)))
+}
+
+fn read_zigzag_i64(buf: &[u8], pos: &mut usize) -> Result<i64> {
+    let zz = read_uvarint(buf, pos)?;
+    Ok(((zz >> 1) as i64) ^ (-((zz & 1) as i64)))
+}
+
+/// 校验 Parquet 文件尾部 `PAR1` 魔数并从 Compact Thrift `FileMetaData` 快速解析总行数与 RowGroup 数。
+pub fn inspect_parquet_file_rows(path: &Path) -> Result<(u64, usize)> {
+    let mut f = File::open(path)?;
+    let footer = read_verified_footer_bytes(&mut f)?;
     parse_footer_rows_and_groups(&footer)
 }
 
