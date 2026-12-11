@@ -12,14 +12,12 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::watch;
-use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{client::IntoClientRequest, http::HeaderValue, Message},
-};
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue, Message};
 use tracing::{info, warn};
 
 use crate::config::ExchangeEndpointConfig;
 use crate::execution::live::CredentialVault;
+use crate::market::connect_low_latency_ws;
 use crate::market::store::MarketStore;
 use crate::types::{
     normalize_exchange_symbol, to_exchange_symbol, ExchangeId, FeedSource, FundingRateTick,
@@ -453,7 +451,7 @@ async fn connect_astralx_once(
         }
     }
 
-    let (mut ws, _) = connect_async(request).await?;
+    let (mut ws, _) = connect_low_latency_ws(request).await?;
     let seq_counter = AtomicU64::new(1);
 
     for s in symbols {

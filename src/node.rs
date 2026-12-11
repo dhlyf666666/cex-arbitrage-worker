@@ -28,7 +28,7 @@ use crate::positions::PositionManager;
 use crate::risk::RiskEngine;
 use crate::runtime::ClusterRuntime;
 use crate::strategy::StrategyEngine;
-use crate::types::{ExecutionStatus, MarketEvent, NodeRole, StrategyAssignmentLease, StrategyKind};
+use crate::types::{ExecutionStatus, NodeRole, StrategyAssignmentLease, StrategyKind};
 
 /// High-Frequency Multi-Shard Execution Node (`arb-worker`).
 /// Runs direct exchange WebSocket feeds -> O(1) InvertedSymbolIndex -> ConflatingShardMailboxes
@@ -44,6 +44,7 @@ pub struct WorkerExecutionNode {
     pub strategy_engine: StrategyEngine,
     pub coordinator: ExecutionCoordinator,
     pub paper_executor: PaperExecutor,
+    pub live_executor: LiveRestExecutor,
     pub position_mgr: PositionManager,
     pub oms: OmsAccountingEngine,
     pub sim_controller: SimulationController,
@@ -82,8 +83,11 @@ impl WorkerExecutionNode {
             store.clone(),
             portfolio.clone(),
         );
-        let dynamic_exec =
-            DynamicModeExecutor::new(config_mgr.clone(), paper_executor.clone(), live_executor);
+        let dynamic_exec = DynamicModeExecutor::new(
+            config_mgr.clone(),
+            paper_executor.clone(),
+            live_executor.clone(),
+        );
         let coordinator = ExecutionCoordinator::new_with_manager(
             Arc::new(dynamic_exec),
             risk_engine.clone(),
@@ -119,6 +123,8 @@ impl WorkerExecutionNode {
         );
 
         let active_streams_init = cfg.symbols.len() * enabled_ex.len();
+        let ticks_processed = Arc::new(AtomicU64::new(0));
+        store.attach_direct_router(cluster.clone(), Arc::clone(&ticks_processed));
 
         Self {
             config_mgr,
@@ -130,6 +136,7 @@ impl WorkerExecutionNode {
             strategy_engine,
             coordinator,
             paper_executor,
+            live_executor,
             position_mgr: PositionManager::new_in_memory(),
             oms: OmsAccountingEngine::new(),
             sim_controller: SimulationController::new(),
@@ -140,7 +147,7 @@ impl WorkerExecutionNode {
             leased_instances: Arc::new(RwLock::new(None)),
             paused: Arc::new(AtomicBool::new(false)),
             active_ws_streams: Arc::new(AtomicUsize::new(active_streams_init)),
-            ticks_processed: Arc::new(AtomicU64::new(0)),
+            ticks_processed,
             opportunities_detected: Arc::new(AtomicU64::new(0)),
             fills_total: Arc::new(AtomicU64::new(0)),
             rollbacks_total: Arc::new(AtomicU64::new(0)),
@@ -230,7 +237,7 @@ impl WorkerExecutionNode {
             return;
         }
         let now_ms = Utc::now().timestamp_millis();
-        let cfg = self.config_mgr.get();
+        let cfg = self.config_mgr.get_arc();
         let (mut opps, _panics) = self.strategy_engine.scan_dirty_batch_sandboxed(
             dirty_symbols,
             &self.cluster,
@@ -375,16 +382,23 @@ impl WorkerExecutionNode {
         }
     }
 
+    /// 启动实盘执行引擎后台守护任务（含 `20s` TLS 连接池保活预热器与三大所常驻鉴权 WebSocket 交易专线）。
+    pub fn spawn_execution_daemons(&self, shutdown: watch::Receiver<bool>) -> Vec<JoinHandle<()>> {
+        self.live_executor.spawn_low_latency_daemons(shutdown)
+    }
+
+    /// 启动分片执行工作池与后台盯市/健康脉冲守护协程（行情帧已由 `MarketStore` 直通推入分片邮箱，零中间广播队列）。
     pub fn spawn_runtime_loop(&self, mut shutdown: watch::Receiver<bool>) -> JoinHandle<()> {
         self.spawn_shard_workers();
         let node = self.clone();
         tokio::spawn(async move {
-            let mut rx = node.store.subscribe();
             info!(
                 shards = node.cluster.shard_count(),
-                "arb-worker 4-Plane Sharded Execution Loop started (0.1µs O(1) Dirty-Symbol Router)"
+                "arb-worker 4-Plane Sharded Execution Loop started (Direct-to-Shard Zero-Copy Router)"
             );
             let mut pulse_ticks = 0u64;
+            let mut pulse_interval = tokio::time::interval(Duration::from_secs(2));
+            pulse_interval.tick().await;
             loop {
                 tokio::select! {
                     _ = shutdown.changed() => {
@@ -394,87 +408,52 @@ impl WorkerExecutionNode {
                         }
                         break;
                     }
-                    evt_res = rx.recv() => {
-                        match evt_res {
-                            Ok(MarketEvent::OrderBookUpdated(k)) => {
-                                node.ticks_processed.fetch_add(1, Ordering::Relaxed);
-                                node.cluster.route_dirty_symbol(&k.symbol);
-                            }
-                            Ok(MarketEvent::FundingUpdated(_, sym)) => {
-                                node.ticks_processed.fetch_add(1, Ordering::Relaxed);
-                                node.cluster.route_dirty_symbol(&sym);
-                            }
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                                node.observability.record_broadcast_lag(skipped);
-                                tracing::warn!(
-                                    skipped_events = skipped,
-                                    "arb-worker 行情事件广播总线发生突发流量跳跃"
-                                );
-                            }
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                        }
-                        while let Ok(ev) = rx.try_recv() {
-                            node.ticks_processed.fetch_add(1, Ordering::Relaxed);
-                            match ev {
-                                MarketEvent::OrderBookUpdated(k) => node.cluster.route_dirty_symbol(&k.symbol),
-                                MarketEvent::FundingUpdated(_, sym) => node.cluster.route_dirty_symbol(&sym),
-                            }
-                        }
-                    }
-                    _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                    _ = pulse_interval.tick() => {
                         pulse_ticks += 1;
                         let _ = node.position_mgr.mark_to_market(
                             &node.store,
                             node.config_mgr.get().strategies.funding.auto_exit_annualized_yield_pct,
                         );
                         if pulse_ticks.is_multiple_of(30) {
-                            let leased_cnt = node
-                                .leased_instances
-                                .read()
-                                .as_ref()
-                                .map_or(0, Vec::len);
-                            let hp = node.observability.sample_host_perf();
-                            let c_snap = node.cluster.snapshot();
-                            let max_eval_us = c_snap
-                                .sandboxes
-                                .iter()
-                                .map(|s| s.max_eval_us)
-                                .max()
-                                .unwrap_or(0);
-                            let sla_breaches: u64 = c_snap
-                                .sandboxes
-                                .iter()
-                                .map(|s| s.sla_breaches_total)
-                                .sum();
-                            let sb_panics: u64 = c_snap
-                                .sandboxes
-                                .iter()
-                                .map(|s| s.panics_caught_total)
-                                .sum();
-                            info!(
-                                ticks_processed = node.processed_ticks_total(),
-                                live_books = node.store.all_books().len(),
-                                live_funding = node.store.all_funding().len(),
-                                leased_strategies = leased_cnt,
-                                opportunities_detected = node.opportunities_total(),
-                                fills_total = node.fills_total(),
-                                cpu_pct = hp.cpu_load_per_core_pct,
-                                mem_pct = hp.host_mem_used_pct,
-                                swap_mb = hp.host_swap_used_mb,
-                                rss_mb = hp.process_rss_mb,
-                                fds = hp.open_fds_count,
-                                max_eval_us = max_eval_us,
-                                sla_breaches = sla_breaches,
-                                panics = node.observability.runtime_panics_total() + sb_panics,
-                                lagged = node.observability.broadcast_lagged_total(),
-                                paused = node.is_paused(),
-                                "arb-worker 执行节点运行健康与性能脉冲"
-                            );
+                            node.emit_health_pulse_log();
                         }
                     }
                 }
             }
         })
+    }
+
+    fn emit_health_pulse_log(&self) {
+        let leased_cnt = self.leased_instances.read().as_ref().map_or(0, Vec::len);
+        let hp = self.observability.sample_host_perf();
+        let c_snap = self.cluster.snapshot();
+        let max_eval_us = c_snap
+            .sandboxes
+            .iter()
+            .map(|s| s.max_eval_us)
+            .max()
+            .unwrap_or(0);
+        let sla_breaches: u64 = c_snap.sandboxes.iter().map(|s| s.sla_breaches_total).sum();
+        let sb_panics: u64 = c_snap.sandboxes.iter().map(|s| s.panics_caught_total).sum();
+        info!(
+            ticks_processed = self.processed_ticks_total(),
+            live_books = self.store.all_books().len(),
+            live_funding = self.store.all_funding().len(),
+            leased_strategies = leased_cnt,
+            opportunities_detected = self.opportunities_total(),
+            fills_total = self.fills_total(),
+            cpu_pct = hp.cpu_load_per_core_pct,
+            mem_pct = hp.host_mem_used_pct,
+            swap_mb = hp.host_swap_used_mb,
+            rss_mb = hp.process_rss_mb,
+            fds = hp.open_fds_count,
+            max_eval_us = max_eval_us,
+            sla_breaches = sla_breaches,
+            panics = self.observability.runtime_panics_total() + sb_panics,
+            lagged = self.observability.broadcast_lagged_total(),
+            paused = self.is_paused(),
+            "arb-worker 执行节点运行健康与性能脉冲"
+        );
     }
 
     pub fn export_prometheus_metrics(&self, node_id: &str, region: &str) -> String {

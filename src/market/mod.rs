@@ -9,8 +9,12 @@ pub mod store;
 
 use std::time::Duration;
 
+use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::handshake::client::Response;
+use tokio_tungstenite::{connect_async_with_config, MaybeTlsStream, WebSocketStream};
 use tracing::info;
 
 use crate::catalog::InstrumentCatalog;
@@ -20,6 +24,60 @@ use crate::market::simulator::{run_market_simulator, SimulationController};
 use crate::market::store::MarketStore;
 use crate::persistence::ConfigManager;
 use crate::types::{ExchangeId, InstrumentType};
+
+/// 单条 WebSocket 连接最大承载交易对数量上限，防止百级币对共用单条 TCP 流引发队头阻塞与帧限频。
+pub const MAX_SYMBOLS_PER_WS_SHARD: usize = 40;
+/// 触发核心主流币独立快车道连接分片的最小总币对阈值。
+const FAST_LANE_SPLIT_THRESHOLD: usize = 12;
+/// 优先隔离至独立低延迟 WebSocket 连接的核心高流动性币对集合。
+const PRIORITY_CORE_SYMBOLS: &[&str] =
+    &["BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT", "XRP/USDT"];
+
+/// 建立显式开启 `TCP_NODELAY`（禁用内核 Nagle 攒包算法）的低延迟 WebSocket TLS 长连接。
+pub async fn connect_low_latency_ws<R>(
+    request: R,
+) -> Result<
+    (WebSocketStream<MaybeTlsStream<TcpStream>>, Response),
+    tokio_tungstenite::tungstenite::Error,
+>
+where
+    R: IntoClientRequest + Unpin,
+{
+    connect_async_with_config(request, None, true).await
+}
+
+/// 将单个市场的订阅币对列表切分为并行连接分片：币对较多时自动将核心大币隔离至独立快车道，并按上限切分长尾币对。
+pub fn partition_ws_symbol_shards(symbols: &[String]) -> Vec<Vec<String>> {
+    if symbols.is_empty() {
+        return Vec::new();
+    }
+    if symbols.len() <= FAST_LANE_SPLIT_THRESHOLD {
+        return vec![symbols.to_vec()];
+    }
+
+    let mut priority_lane = Vec::new();
+    let mut regular_pool = Vec::new();
+    for sym in symbols {
+        if PRIORITY_CORE_SYMBOLS.contains(&sym.as_str()) {
+            priority_lane.push(sym.clone());
+        } else {
+            regular_pool.push(sym.clone());
+        }
+    }
+
+    let mut shards = Vec::new();
+    if !priority_lane.is_empty() && !regular_pool.is_empty() {
+        shards.push(priority_lane);
+        for chunk in regular_pool.chunks(MAX_SYMBOLS_PER_WS_SHARD) {
+            shards.push(chunk.to_vec());
+        }
+    } else {
+        for chunk in symbols.chunks(MAX_SYMBOLS_PER_WS_SHARD) {
+            shards.push(chunk.to_vec());
+        }
+    }
+    shards
+}
 
 /// 工作节点行情启动上下文（收敛配置、存储、密钥库与交易对上架目录，使入参保持 `<= 5` 个）。
 #[derive(Clone)]
@@ -62,7 +120,6 @@ fn launch_native_ws_generation(
         .filter(|s| s.ends_with("/USDT"))
         .cloned()
         .collect();
-    let cat_ref = ctx.catalog.as_ref();
 
     info!(
         symbols = config.symbols.len(),
@@ -71,162 +128,225 @@ fn launch_native_ws_generation(
     );
 
     if config.exchanges.binance.enabled {
-        let spot_s = filter_worker_venue_pairs(
-            cat_ref,
-            ExchangeId::Binance,
-            &config.symbols,
-            InstrumentType::Spot,
-        );
-        let perp_s = filter_worker_venue_pairs(
-            cat_ref,
-            ExchangeId::Binance,
-            &perp_candidates,
-            InstrumentType::Perp,
-        );
-        if !spot_s.is_empty() {
-            handles.push(tokio::spawn(binance::run_binance_spot_feed(
-                config.exchanges.binance.clone(),
-                spot_s,
-                ctx.store.clone(),
-                gen_shutdown.clone(),
-            )));
-        }
-        if !perp_s.is_empty() {
-            handles.push(tokio::spawn(binance::run_binance_perp_feed(
-                config.exchanges.binance.clone(),
-                perp_s,
-                ctx.store.clone(),
-                gen_shutdown.clone(),
-            )));
-        }
+        spawn_sharded_binance_feeds(config, ctx, &perp_candidates, gen_shutdown, &mut handles);
     }
-
     if config.exchanges.okx.enabled {
-        let spot_s = filter_worker_venue_pairs(
-            cat_ref,
-            ExchangeId::Okx,
-            &config.symbols,
-            InstrumentType::Spot,
-        );
-        let perp_s = filter_worker_venue_pairs(
-            cat_ref,
-            ExchangeId::Okx,
-            &perp_candidates,
-            InstrumentType::Perp,
-        );
-        if !spot_s.is_empty() || !perp_s.is_empty() {
-            handles.push(tokio::spawn(okx::run_okx_feed(
-                config.exchanges.okx.clone(),
-                spot_s,
-                perp_s,
-                ctx.store.clone(),
-                gen_shutdown.clone(),
-            )));
-        }
+        spawn_sharded_okx_feeds(config, ctx, &perp_candidates, gen_shutdown, &mut handles);
     }
-
     if config.exchanges.bybit.enabled {
-        let spot_s = filter_worker_venue_pairs(
-            cat_ref,
-            ExchangeId::Bybit,
-            &config.symbols,
-            InstrumentType::Spot,
-        );
-        let perp_s = filter_worker_venue_pairs(
-            cat_ref,
-            ExchangeId::Bybit,
-            &perp_candidates,
-            InstrumentType::Perp,
-        );
-        if !spot_s.is_empty() {
-            handles.push(tokio::spawn(bybit::run_bybit_feed(
-                config.exchanges.bybit.clone(),
-                spot_s,
-                InstrumentType::Spot,
-                ctx.store.clone(),
-                gen_shutdown.clone(),
-            )));
-        }
-        if !perp_s.is_empty() {
-            handles.push(tokio::spawn(bybit::run_bybit_feed(
-                config.exchanges.bybit.clone(),
-                perp_s,
-                InstrumentType::Perp,
-                ctx.store.clone(),
-                gen_shutdown.clone(),
-            )));
-        }
+        spawn_sharded_bybit_feeds(config, ctx, &perp_candidates, gen_shutdown, &mut handles);
     }
-
     if config.exchanges.astralx.enabled {
-        let spot_s = filter_worker_venue_pairs(
-            cat_ref,
-            ExchangeId::Astralx,
-            &config.symbols,
-            InstrumentType::Spot,
-        );
-        let perp_s = filter_worker_venue_pairs(
-            cat_ref,
-            ExchangeId::Astralx,
-            &perp_candidates,
-            InstrumentType::Perp,
-        );
-        if !spot_s.is_empty() {
-            handles.push(tokio::spawn(astralx::run_astralx_feed(
-                config.exchanges.astralx.clone(),
-                spot_s,
-                InstrumentType::Spot,
-                ctx.store.clone(),
-                ctx.vault.clone(),
-                gen_shutdown.clone(),
-            )));
-        }
-        if !perp_s.is_empty() {
-            handles.push(tokio::spawn(astralx::run_astralx_feed(
-                config.exchanges.astralx.clone(),
-                perp_s,
-                InstrumentType::Perp,
-                ctx.store.clone(),
-                ctx.vault.clone(),
-                gen_shutdown.clone(),
-            )));
-        }
+        spawn_sharded_astralx_feeds(config, ctx, &perp_candidates, gen_shutdown, &mut handles);
     }
-
     if config.exchanges.hotcoin.enabled {
-        let spot_s = filter_worker_venue_pairs(
-            cat_ref,
-            ExchangeId::Hotcoin,
-            &config.symbols,
-            InstrumentType::Spot,
-        );
-        let perp_s = filter_worker_venue_pairs(
-            cat_ref,
-            ExchangeId::Hotcoin,
-            &perp_candidates,
-            InstrumentType::Perp,
-        );
-        if !spot_s.is_empty() {
-            handles.push(tokio::spawn(hotcoin::run_hotcoin_feed(
-                config.exchanges.hotcoin.clone(),
-                spot_s,
-                InstrumentType::Spot,
-                ctx.store.clone(),
-                gen_shutdown.clone(),
-            )));
-        }
-        if !perp_s.is_empty() {
-            handles.push(tokio::spawn(hotcoin::run_hotcoin_feed(
-                config.exchanges.hotcoin.clone(),
-                perp_s,
-                InstrumentType::Perp,
-                ctx.store.clone(),
-                gen_shutdown.clone(),
-            )));
-        }
+        spawn_sharded_hotcoin_feeds(config, ctx, &perp_candidates, gen_shutdown, &mut handles);
     }
 
     handles
+}
+
+/// 按分片连接池启动 Binance 现货与永续合约行情通道。
+fn spawn_sharded_binance_feeds(
+    config: &SystemConfig,
+    ctx: &WorkerMarketFeedContext,
+    perp_candidates: &[String],
+    gen_shutdown: &watch::Receiver<bool>,
+    handles: &mut Vec<JoinHandle<()>>,
+) {
+    let cat_ref = ctx.catalog.as_ref();
+    let spot_s = filter_worker_venue_pairs(
+        cat_ref,
+        ExchangeId::Binance,
+        &config.symbols,
+        InstrumentType::Spot,
+    );
+    let perp_s = filter_worker_venue_pairs(
+        cat_ref,
+        ExchangeId::Binance,
+        perp_candidates,
+        InstrumentType::Perp,
+    );
+    for shard in partition_ws_symbol_shards(&spot_s) {
+        handles.push(tokio::spawn(binance::run_binance_spot_feed(
+            config.exchanges.binance.clone(),
+            shard,
+            ctx.store.clone(),
+            gen_shutdown.clone(),
+        )));
+    }
+    for shard in partition_ws_symbol_shards(&perp_s) {
+        handles.push(tokio::spawn(binance::run_binance_perp_feed(
+            config.exchanges.binance.clone(),
+            shard,
+            ctx.store.clone(),
+            gen_shutdown.clone(),
+        )));
+    }
+}
+
+/// 按分片连接池启动 OKX 现货与永续合约行情通道。
+fn spawn_sharded_okx_feeds(
+    config: &SystemConfig,
+    ctx: &WorkerMarketFeedContext,
+    perp_candidates: &[String],
+    gen_shutdown: &watch::Receiver<bool>,
+    handles: &mut Vec<JoinHandle<()>>,
+) {
+    let cat_ref = ctx.catalog.as_ref();
+    let spot_s = filter_worker_venue_pairs(
+        cat_ref,
+        ExchangeId::Okx,
+        &config.symbols,
+        InstrumentType::Spot,
+    );
+    let perp_s = filter_worker_venue_pairs(
+        cat_ref,
+        ExchangeId::Okx,
+        perp_candidates,
+        InstrumentType::Perp,
+    );
+    let spot_shards = partition_ws_symbol_shards(&spot_s);
+    let perp_shards = partition_ws_symbol_shards(&perp_s);
+    let max_len = spot_shards.len().max(perp_shards.len());
+    for idx in 0..max_len {
+        let s_slice = spot_shards.get(idx).cloned().unwrap_or_default();
+        let p_slice = perp_shards.get(idx).cloned().unwrap_or_default();
+        if !s_slice.is_empty() || !p_slice.is_empty() {
+            handles.push(tokio::spawn(okx::run_okx_feed(
+                config.exchanges.okx.clone(),
+                s_slice,
+                p_slice,
+                ctx.store.clone(),
+                gen_shutdown.clone(),
+            )));
+        }
+    }
+}
+
+/// 按分片连接池启动 Bybit V5 现货与永续合约行情通道。
+fn spawn_sharded_bybit_feeds(
+    config: &SystemConfig,
+    ctx: &WorkerMarketFeedContext,
+    perp_candidates: &[String],
+    gen_shutdown: &watch::Receiver<bool>,
+    handles: &mut Vec<JoinHandle<()>>,
+) {
+    let cat_ref = ctx.catalog.as_ref();
+    let spot_s = filter_worker_venue_pairs(
+        cat_ref,
+        ExchangeId::Bybit,
+        &config.symbols,
+        InstrumentType::Spot,
+    );
+    let perp_s = filter_worker_venue_pairs(
+        cat_ref,
+        ExchangeId::Bybit,
+        perp_candidates,
+        InstrumentType::Perp,
+    );
+    for shard in partition_ws_symbol_shards(&spot_s) {
+        handles.push(tokio::spawn(bybit::run_bybit_feed(
+            config.exchanges.bybit.clone(),
+            shard,
+            InstrumentType::Spot,
+            ctx.store.clone(),
+            gen_shutdown.clone(),
+        )));
+    }
+    for shard in partition_ws_symbol_shards(&perp_s) {
+        handles.push(tokio::spawn(bybit::run_bybit_feed(
+            config.exchanges.bybit.clone(),
+            shard,
+            InstrumentType::Perp,
+            ctx.store.clone(),
+            gen_shutdown.clone(),
+        )));
+    }
+}
+
+/// 按分片连接池启动 AstralX 现货与永续合约行情通道。
+fn spawn_sharded_astralx_feeds(
+    config: &SystemConfig,
+    ctx: &WorkerMarketFeedContext,
+    perp_candidates: &[String],
+    gen_shutdown: &watch::Receiver<bool>,
+    handles: &mut Vec<JoinHandle<()>>,
+) {
+    let cat_ref = ctx.catalog.as_ref();
+    let spot_s = filter_worker_venue_pairs(
+        cat_ref,
+        ExchangeId::Astralx,
+        &config.symbols,
+        InstrumentType::Spot,
+    );
+    let perp_s = filter_worker_venue_pairs(
+        cat_ref,
+        ExchangeId::Astralx,
+        perp_candidates,
+        InstrumentType::Perp,
+    );
+    for shard in partition_ws_symbol_shards(&spot_s) {
+        handles.push(tokio::spawn(astralx::run_astralx_feed(
+            config.exchanges.astralx.clone(),
+            shard,
+            InstrumentType::Spot,
+            ctx.store.clone(),
+            ctx.vault.clone(),
+            gen_shutdown.clone(),
+        )));
+    }
+    for shard in partition_ws_symbol_shards(&perp_s) {
+        handles.push(tokio::spawn(astralx::run_astralx_feed(
+            config.exchanges.astralx.clone(),
+            shard,
+            InstrumentType::Perp,
+            ctx.store.clone(),
+            ctx.vault.clone(),
+            gen_shutdown.clone(),
+        )));
+    }
+}
+
+/// 按分片连接池启动 Hotcoin 现货与永续合约行情通道。
+fn spawn_sharded_hotcoin_feeds(
+    config: &SystemConfig,
+    ctx: &WorkerMarketFeedContext,
+    perp_candidates: &[String],
+    gen_shutdown: &watch::Receiver<bool>,
+    handles: &mut Vec<JoinHandle<()>>,
+) {
+    let cat_ref = ctx.catalog.as_ref();
+    let spot_s = filter_worker_venue_pairs(
+        cat_ref,
+        ExchangeId::Hotcoin,
+        &config.symbols,
+        InstrumentType::Spot,
+    );
+    let perp_s = filter_worker_venue_pairs(
+        cat_ref,
+        ExchangeId::Hotcoin,
+        perp_candidates,
+        InstrumentType::Perp,
+    );
+    for shard in partition_ws_symbol_shards(&spot_s) {
+        handles.push(tokio::spawn(hotcoin::run_hotcoin_feed(
+            config.exchanges.hotcoin.clone(),
+            shard,
+            InstrumentType::Spot,
+            ctx.store.clone(),
+            gen_shutdown.clone(),
+        )));
+    }
+    for shard in partition_ws_symbol_shards(&perp_s) {
+        handles.push(tokio::spawn(hotcoin::run_hotcoin_feed(
+            config.exchanges.hotcoin.clone(),
+            shard,
+            InstrumentType::Perp,
+            ctx.store.clone(),
+            gen_shutdown.clone(),
+        )));
+    }
 }
 
 /// 启动工作节点行情源守护协程：动态监听分片币对租约、密钥变更与交易所上架目录刷新，实时调整 WebSocket 订阅。

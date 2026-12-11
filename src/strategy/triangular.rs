@@ -225,6 +225,18 @@ impl TriangularArbitrageStrategy {
         exchanges: &ExchangesConfig,
         now_ms: i64,
     ) -> Vec<ArbitrageOpportunity> {
+        let cycle_refs: Vec<&TriangularCycleConfig> = cfg.cycles.iter().collect();
+        Self::evaluate_for_cycles(cfg, &cycle_refs, store, exchanges, now_ms)
+    }
+
+    /// 针对受脏币对触达的三角环路引用切片进行评估，避免热路径克隆全部三角环路配置。
+    pub fn evaluate_for_cycles(
+        cfg: &TriangularStrategyConfig,
+        cycles: &[&TriangularCycleConfig],
+        store: &MarketStore,
+        exchanges: &ExchangesConfig,
+        now_ms: i64,
+    ) -> Vec<ArbitrageOpportunity> {
         let mut opportunities = Vec::new();
         if cfg.target_notional_usd <= Decimal::ZERO {
             return opportunities;
@@ -234,7 +246,7 @@ impl TriangularArbitrageStrategy {
             let fee_rate = exchanges.taker_fee_rate(ex, InstrumentType::Spot);
             let fee_bps = exchanges.get(ex).taker_fee_bps;
 
-            for cycle in &cfg.cycles {
+            for &cycle in cycles {
                 if let Some(fwd) =
                     Self::evaluate_forward(cfg, ex, cycle, store, fee_rate, fee_bps, now_ms)
                 {

@@ -3,16 +3,31 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use dashmap::DashMap;
+use parking_lot::RwLock;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
+use crate::runtime::ClusterRuntime;
 use crate::types::{
     split_symbol, ExchangeId, FeedSource, FundingRateTick, InstrumentType, MarketEvent, MarketKey,
-    OrderBookSnapshot,
+    OrderBookSnapshot, PriceLevel,
 };
 
+/// 逐笔最优买卖盘（BBO）增量更新参数对象（收敛多字段入参，消除易混位置参数）。
+#[derive(Debug, Clone, Copy)]
+pub struct BboUpdate<'a> {
+    pub exchange: ExchangeId,
+    pub symbol: &'a str,
+    pub instrument: InstrumentType,
+    pub best_bid: PriceLevel,
+    pub best_ask: PriceLevel,
+    pub timestamp_ms: i64,
+    pub sequence: u64,
+}
+
+const MAX_MERGED_DEPTH_LEVELS: usize = 5;
 const MAX_FRESH_BOOK_AGE_MS: i64 = 12_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,6 +49,10 @@ pub struct VenueHealthSnapshot {
     pub last_error: Option<String>,
 }
 
+/// 直通分片路由器绑定信息：盘口更新时无需经过 `broadcast::channel` 中转协程，直接推入对应分片合并邮箱。
+type DirectShardRouter = (ClusterRuntime, Arc<AtomicU64>);
+
+/// 实时行情内存仓库：基于分片 `DashMap` 与 `Arc` 零拷贝快照维护多交易所多档盘口、逐笔 BBO 与资金费率。
 #[derive(Clone)]
 pub struct MarketStore {
     books: Arc<DashMap<MarketKey, Arc<OrderBookSnapshot>>>,
@@ -42,6 +61,7 @@ pub struct MarketStore {
     venue_disconnects: Arc<DashMap<ExchangeId, u64>>,
     venue_errors: Arc<DashMap<ExchangeId, (i64, String)>>,
     event_tx: broadcast::Sender<MarketEvent>,
+    direct_router: Arc<RwLock<Option<DirectShardRouter>>>,
     total_updates: Arc<AtomicU64>,
 }
 
@@ -61,7 +81,26 @@ impl MarketStore {
             venue_disconnects: Arc::new(DashMap::new()),
             venue_errors: Arc::new(DashMap::new()),
             event_tx,
+            direct_router: Arc::new(RwLock::new(None)),
             total_updates: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// 绑定执行节点分片路由器：使每次盘口或资金费率更新在当前线程直接 `O(1)` 投递至分片邮箱，消除广播中转延迟与溢出丢帧。
+    pub fn attach_direct_router(&self, cluster: ClusterRuntime, ticks_counter: Arc<AtomicU64>) {
+        *self.direct_router.write() = Some((cluster, ticks_counter));
+    }
+
+    /// 将变更币对直接路由到对应分片合并邮箱；若未绑定直通路由器且存在外部订阅者，则回退发送广播事件。
+    #[inline]
+    fn notify_symbol_updated(&self, symbol: &str, fallback_event: impl FnOnce() -> MarketEvent) {
+        if let Some((ref cluster, ref counter)) = *self.direct_router.read() {
+            counter.fetch_add(1, Ordering::Relaxed);
+            cluster.route_dirty_symbol(symbol);
+            return;
+        }
+        if self.event_tx.receiver_count() > 0 {
+            let _ = self.event_tx.send(fallback_event());
         }
     }
 
@@ -81,6 +120,7 @@ impl MarketStore {
         self.event_tx.subscribe()
     }
 
+    /// 写入多档盘口快照；若当前已存在序列号更新的逐笔 BBO 快照，仅后台补齐二至五档有效深度而不回退顶层最优价。
     pub fn update_book(&self, snapshot: OrderBookSnapshot) {
         if let (Some(best_bid), Some(best_ask)) = (snapshot.bids.first(), snapshot.asks.first()) {
             if best_bid.price >= best_ask.price {
@@ -90,13 +130,133 @@ impl MarketStore {
         let ex = snapshot.exchange;
         let is_live = snapshot.source == FeedSource::LiveWs;
         let key = snapshot.key();
+
+        if is_live && snapshot.sequence > 0 && self.try_backfill_deeper_levels(&key, &snapshot) {
+            *self.venue_counters.entry(ex).or_insert(0) += 1;
+            self.clear_feed_error(ex);
+            return;
+        }
+
         self.books.insert(key.clone(), Arc::new(snapshot));
         *self.venue_counters.entry(ex).or_insert(0) += 1;
         if is_live {
             self.clear_feed_error(ex);
         }
         self.total_updates.fetch_add(1, Ordering::Relaxed);
-        let _ = self.event_tx.send(MarketEvent::OrderBookUpdated(key));
+        self.notify_symbol_updated(&key.symbol, || MarketEvent::OrderBookUpdated(key.clone()));
+    }
+
+    /// 当迟到的多档快照序列号落后于内存中最新逐笔 BBO 时，保留最新买一卖一并回填深档流动性，返回 `true` 表示已完成后台回填。
+    fn try_backfill_deeper_levels(&self, key: &MarketKey, incoming: &OrderBookSnapshot) -> bool {
+        let Some(existing) = self.books.get(key) else {
+            return false;
+        };
+        if existing.source != FeedSource::LiveWs || existing.sequence <= incoming.sequence {
+            return false;
+        }
+        let (Some(&top_bid), Some(&top_ask)) = (existing.bids.first(), existing.asks.first())
+        else {
+            return false;
+        };
+        let mut merged_bids = Vec::with_capacity(MAX_MERGED_DEPTH_LEVELS);
+        merged_bids.push(top_bid);
+        for lvl in &incoming.bids {
+            if lvl.price < top_bid.price && merged_bids.len() < MAX_MERGED_DEPTH_LEVELS {
+                merged_bids.push(*lvl);
+            }
+        }
+        let mut merged_asks = Vec::with_capacity(MAX_MERGED_DEPTH_LEVELS);
+        merged_asks.push(top_ask);
+        for lvl in &incoming.asks {
+            if lvl.price > top_ask.price && merged_asks.len() < MAX_MERGED_DEPTH_LEVELS {
+                merged_asks.push(*lvl);
+            }
+        }
+        let backfilled = OrderBookSnapshot {
+            exchange: existing.exchange,
+            symbol: existing.symbol.clone(),
+            instrument: existing.instrument,
+            bids: merged_bids,
+            asks: merged_asks,
+            timestamp_ms: existing.timestamp_ms,
+            sequence: existing.sequence,
+            source: FeedSource::LiveWs,
+        };
+        drop(existing);
+        self.books.insert(key.clone(), Arc::new(backfilled));
+        true
+    }
+
+    /// 融合 `0ms / 10ms` 极速逐笔最优买卖盘（BBO）：即时刷新第 1 档价格并保留既有有效二至五档深度，避免交叉盘后直通唤醒分片。
+    pub fn update_bbo(&self, tick: BboUpdate<'_>) {
+        if tick.best_bid.price <= Decimal::ZERO
+            || tick.best_ask.price <= Decimal::ZERO
+            || tick.best_bid.quantity <= Decimal::ZERO
+            || tick.best_ask.quantity <= Decimal::ZERO
+            || tick.best_bid.price >= tick.best_ask.price
+        {
+            return;
+        }
+        let key = MarketKey::new(tick.exchange, tick.symbol, tick.instrument);
+        let Some((bids, asks, next_seq)) = self.merge_bbo_levels(&key, &tick) else {
+            return;
+        };
+
+        let snapshot = OrderBookSnapshot {
+            exchange: tick.exchange,
+            symbol: tick.symbol.to_string(),
+            instrument: tick.instrument,
+            bids,
+            asks,
+            timestamp_ms: tick.timestamp_ms,
+            sequence: next_seq,
+            source: FeedSource::LiveWs,
+        };
+        self.books.insert(key.clone(), Arc::new(snapshot));
+        *self.venue_counters.entry(tick.exchange).or_insert(0) += 1;
+        self.clear_feed_error(tick.exchange);
+        self.total_updates.fetch_add(1, Ordering::Relaxed);
+        self.notify_symbol_updated(tick.symbol, || MarketEvent::OrderBookUpdated(key));
+    }
+
+    /// 将最新第 1 档买卖盘与已有二至五档深度合并并校验序列号单调递增；若收到乱序旧帧则返回 `None`。
+    fn merge_bbo_levels(
+        &self,
+        key: &MarketKey,
+        tick: &BboUpdate<'_>,
+    ) -> Option<(Vec<PriceLevel>, Vec<PriceLevel>, u64)> {
+        let Some(existing) = self.books.get(key) else {
+            return Some((
+                vec![tick.best_bid],
+                vec![tick.best_ask],
+                tick.sequence.max(1),
+            ));
+        };
+        if tick.sequence > 0 && existing.sequence > tick.sequence {
+            return None;
+        }
+        let mut merged_bids =
+            Vec::with_capacity(existing.bids.len().clamp(1, MAX_MERGED_DEPTH_LEVELS));
+        merged_bids.push(tick.best_bid);
+        for lvl in existing.bids.iter().skip(1) {
+            if lvl.price < tick.best_bid.price && merged_bids.len() < MAX_MERGED_DEPTH_LEVELS {
+                merged_bids.push(*lvl);
+            }
+        }
+        let mut merged_asks =
+            Vec::with_capacity(existing.asks.len().clamp(1, MAX_MERGED_DEPTH_LEVELS));
+        merged_asks.push(tick.best_ask);
+        for lvl in existing.asks.iter().skip(1) {
+            if lvl.price > tick.best_ask.price && merged_asks.len() < MAX_MERGED_DEPTH_LEVELS {
+                merged_asks.push(*lvl);
+            }
+        }
+        let seq = if tick.sequence > 0 {
+            tick.sequence
+        } else {
+            existing.sequence.wrapping_add(1)
+        };
+        Some((merged_bids, merged_asks, seq))
     }
 
     pub fn update_funding(&self, tick: FundingRateTick) {
@@ -105,9 +265,7 @@ impl MarketStore {
         self.funding.insert(key.clone(), Arc::new(tick));
         *self.venue_counters.entry(ex).or_insert(0) += 1;
         self.total_updates.fetch_add(1, Ordering::Relaxed);
-        let _ = self
-            .event_tx
-            .send(MarketEvent::FundingUpdated(key.0, key.1));
+        self.notify_symbol_updated(&key.1, || MarketEvent::FundingUpdated(key.0, key.1.clone()));
     }
 
     pub fn get_book(

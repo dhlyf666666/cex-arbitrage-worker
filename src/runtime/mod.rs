@@ -89,14 +89,13 @@ impl ClusterRuntime {
         count
     }
 
-    /// Routes an incoming orderbook or funding tick in O(1) to its owning partitioned worker shard,
-    /// coalescing duplicate stale updates automatically under burst traffic.
+    /// 以 `O(1)` 零堆分配将变更币对路由至所属分片合并邮箱，突发洪峰下自动合并重复通知。
     pub fn route_dirty_symbol(&self, symbol: &str) {
-        let shard_id = self.symbol_index.shard_for(symbol);
+        let (shard_id, interned) = self.symbol_index.resolve_shard_and_symbol(symbol);
         let guard = self.shards.read();
         if !guard.is_empty() {
             let target = &guard[shard_id % guard.len()];
-            target.push_dirty_symbol(symbol);
+            target.push_dirty_interned(symbol, interned);
         }
     }
 
@@ -271,7 +270,7 @@ impl ClusterRuntime {
                 let mut evals_in_shard = 0u64;
                 for dirty_sym in &batch {
                     if let Some(route) = bench_index.lookup(dirty_sym) {
-                        for strat_id in &route.strategy_ids {
+                        for strat_id in route.strategy_ids.iter() {
                             let _ = bench_sandbox.execute_isolated(strat_id, strat_id, || {
                                 // Simulate fixed-point Decimal spread & fee threshold check
                                 let spread = dec!(12.4) - dec!(7.5);

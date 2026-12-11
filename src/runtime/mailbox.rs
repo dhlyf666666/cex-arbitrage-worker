@@ -11,14 +11,12 @@ use tokio::sync::Notify;
 use crate::runtime::index::InvertedSymbolIndex;
 
 struct ConflatingQueueState {
-    fifo: VecDeque<String>,
-    dirty: HashSet<String>,
+    fifo: VecDeque<Arc<str>>,
+    dirty: HashSet<Arc<str>>,
     latencies_us: VecDeque<u64>,
 }
 
-/// Per-shard Latest-Tick Conflation Mailbox.
-/// When a symbol ticks 50 times in 2ms under volatile market bursts, intermediate ticks coalesce in O(1)
-/// so the shard worker never builds queue lag and always evaluates the freshest top-of-book.
+/// 分片级最新 Tick 合并邮箱：使用预驻留 `Arc<str>` 符号消除热路径重复堆分配，并在行情爆发时 `O(1)` 合并未消费旧通知。
 pub struct ConflatingShardMailbox {
     pub shard_id: usize,
     state: Mutex<ConflatingQueueState>,
@@ -50,8 +48,13 @@ impl ConflatingShardMailbox {
         })
     }
 
-    /// O(1) non-blocking dirty-symbol push with automatic duplicate conflation.
+    /// `O(1)` 非阻塞推入脏币对（兼容外部直接传入 `&str`）。
     pub fn push_dirty_symbol(&self, symbol: &str) {
+        self.push_dirty_interned(symbol, None);
+    }
+
+    /// `O(1)` 零分配推入预驻留 `Arc<str>` 脏币对：若该币对已在待处理队列中则直接原子计数合并返回。
+    pub fn push_dirty_interned(&self, symbol: &str, pre_interned: Option<Arc<str>>) {
         self.enqueued_ticks.fetch_add(1, Ordering::Relaxed);
         let should_wake = {
             let mut guard = self.state.lock();
@@ -60,15 +63,15 @@ impl ConflatingShardMailbox {
                 return;
             }
             if guard.fifo.len() >= self.max_capacity {
-                // Bounded ring backpressure: evict oldest stale symbol to keep memory O(1) bounded
                 if let Some(evicted) = guard.fifo.pop_front() {
                     guard.dirty.remove(&evicted);
                 }
                 self.conflated_ticks.fetch_add(1, Ordering::Relaxed);
             }
             let was_empty = guard.fifo.is_empty();
-            guard.dirty.insert(symbol.to_string());
-            guard.fifo.push_back(symbol.to_string());
+            let sym_arc = pre_interned.unwrap_or_else(|| Arc::from(symbol));
+            guard.dirty.insert(Arc::clone(&sym_arc));
+            guard.fifo.push_back(sym_arc);
             let depth = guard.fifo.len();
             self.max_queue_depth.fetch_max(depth, Ordering::Relaxed);
             was_empty
@@ -99,7 +102,7 @@ impl ConflatingShardMailbox {
         for _ in 0..take_n {
             if let Some(sym) = guard.fifo.pop_front() {
                 guard.dirty.remove(&sym);
-                batch.push(sym);
+                batch.push(sym.to_string());
             }
         }
         batch

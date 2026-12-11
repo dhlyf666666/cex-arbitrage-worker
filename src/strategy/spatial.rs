@@ -34,6 +34,36 @@ impl SpatialArbitrageStrategy {
         portfolio: Option<&AccountPortfolio>,
         now_ms: i64,
     ) -> Vec<ArbitrageOpportunity> {
+        Self::evaluate_slice(cfg, &cfg.symbols, store, exchanges, portfolio, now_ms)
+    }
+
+    /// 针对脏币对切片直接评估跨所空间价差，避免热路径克隆整份 `SpatialStrategyConfig`（入参保持 `<= 5` 个）。
+    pub fn evaluate_for_symbols(
+        sys_cfg: &SystemConfig,
+        symbols: &[String],
+        store: &MarketStore,
+        portfolio: Option<&AccountPortfolio>,
+        now_ms: i64,
+    ) -> Vec<ArbitrageOpportunity> {
+        Self::evaluate_slice(
+            &sys_cfg.strategies.spatial,
+            symbols,
+            store,
+            &sys_cfg.exchanges,
+            portfolio,
+            now_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_slice(
+        cfg: &SpatialStrategyConfig,
+        symbols: &[String],
+        store: &MarketStore,
+        exchanges: &ExchangesConfig,
+        portfolio: Option<&AccountPortfolio>,
+        now_ms: i64,
+    ) -> Vec<ArbitrageOpportunity> {
         let mut opportunities = Vec::new();
         let active_exchanges = exchanges.enabled_exchanges();
         if active_exchanges.len() < 2 {
@@ -47,7 +77,7 @@ impl SpatialArbitrageStrategy {
 
         let min_coverage = cfg.min_depth_coverage_ratio.max(dec!(1.0));
 
-        for symbol in &cfg.symbols {
+        for symbol in symbols {
             for &buy_ex in &active_exchanges {
                 let Some(buy_book) = store.get_book(buy_ex, symbol, InstrumentType::Spot) else {
                     continue;

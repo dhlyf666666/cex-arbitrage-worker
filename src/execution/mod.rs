@@ -2,6 +2,7 @@ pub mod coordinator;
 pub mod live;
 pub mod paper;
 pub mod portfolio;
+pub mod ws_trade;
 
 use async_trait::async_trait;
 

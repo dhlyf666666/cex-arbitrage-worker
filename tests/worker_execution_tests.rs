@@ -449,3 +449,172 @@ async fn test_hotcoin_worker_ws_tuple_funding_and_stale_book_rejection() {
     node.evaluate_dirty_batch(&["BTC/USDT".to_string()]).await;
     assert_eq!(node.opportunities_total(), 0);
 }
+
+#[test]
+fn test_zero_copy_bbo_monotonic_merge_and_direct_shard_routing() {
+    use std::collections::HashMap;
+
+    use cex_arbitrage_worker::market::binance::{
+        build_binance_symbol_lookup, ingest_binance_combined_frame,
+    };
+    use cex_arbitrage_worker::market::bybit::{
+        build_bybit_symbol_lookup, ingest_bybit_ws_frame, BybitIngestContext, LocalBybitBook,
+    };
+    use cex_arbitrage_worker::market::okx::{build_okx_inst_lookup, ingest_okx_ws_frame};
+
+    let node = WorkerExecutionNode::from_system_config(SystemConfig::paper_sandbox_default());
+    let now = Utc::now().timestamp_millis();
+    let syms = vec!["BTC/USDT".to_string()];
+
+    // 1. Binance 0ms @bookTicker arrives first with newer updateId=505
+    let bn_map = build_binance_symbol_lookup(&syms, InstrumentType::Spot);
+    let bt_raw = r#"{"stream":"btcusdt@bookTicker","data":{"u":505,"s":"BTCUSDT","b":"95020.00","B":"1.80","a":"95025.00","A":"2.10"}}"#;
+    assert!(ingest_binance_combined_frame(
+        bt_raw,
+        InstrumentType::Spot,
+        &bn_map,
+        &node.store,
+        now,
+    ));
+
+    // Delayed 100ms @depth5 snapshot arrives later with older lastUpdateId=502:
+    // Top-of-book MUST stay at 95020 / 95025 (seq=505) while L2..L3 deeper levels are backfilled!
+    let stale_depth_raw = r#"{"stream":"btcusdt@depth5@100ms","data":{"lastUpdateId":502,"bids":[["95000.00","1.0"],["94990.00","3.5"]],"asks":[["95010.00","1.0"],["95035.00","4.0"]]}}"#;
+    assert!(ingest_binance_combined_frame(
+        stale_depth_raw,
+        InstrumentType::Spot,
+        &bn_map,
+        &node.store,
+        now + 5,
+    ));
+
+    let bn_book = node
+        .store
+        .get_book(ExchangeId::Binance, "BTC/USDT", InstrumentType::Spot)
+        .expect("Binance book should exist");
+    assert_eq!(bn_book.sequence, 505);
+    assert_eq!(bn_book.best_bid().unwrap().price, dec!(95020.00));
+    assert_eq!(bn_book.best_ask().unwrap().price, dec!(95025.00));
+    assert_eq!(bn_book.bids.len(), 3);
+    assert_eq!(bn_book.asks.len(), 2);
+
+    // 2. OKX 10ms bbo-tbt Perp SWAP frame converts contract face value (BTC ctVal=0.01) zero-copy
+    let okx_map = build_okx_inst_lookup(&[], &syms);
+    let okx_bbo = r#"{"arg":{"channel":"bbo-tbt","instId":"BTC-USDT-SWAP"},"data":[{"asks":[["95030.5","120","0","4"]],"bids":[["95028.0","150","0","6"]],"ts":"1752974767759","seqId":8810}]}"#;
+    assert!(ingest_okx_ws_frame(okx_bbo, &okx_map, &node.store, now));
+    let okx_perp = node
+        .store
+        .get_book(ExchangeId::Okx, "BTC/USDT", InstrumentType::Perp)
+        .expect("OKX Perp BBO book should exist");
+    assert_eq!(okx_perp.best_bid().unwrap().price, dec!(95028.0));
+    assert_eq!(okx_perp.best_bid().unwrap().quantity, dec!(1.50));
+
+    // 3. Bybit 10ms orderbook.1 L1 snapshot
+    let byb_map = build_bybit_symbol_lookup(&syms, InstrumentType::Spot);
+    let mut byb_books: HashMap<String, LocalBybitBook> = HashMap::new();
+    let byb_ctx = BybitIngestContext {
+        instrument: InstrumentType::Spot,
+        symbol_map: &byb_map,
+        store: &node.store,
+        now_ms: now,
+    };
+    let byb_l1 = r#"{"topic":"orderbook.1.BTCUSDT","type":"snapshot","ts":1752974767759,"data":{"s":"BTCUSDT","b":[["95021.0","0.95"]],"a":[["95024.0","1.15"]],"u":19,"seq":9901}}"#;
+    assert!(ingest_bybit_ws_frame(byb_l1, &byb_ctx, &mut byb_books));
+    let byb_book = node
+        .store
+        .get_book(ExchangeId::Bybit, "BTC/USDT", InstrumentType::Spot)
+        .expect("Bybit L1 book should exist");
+    assert_eq!(byb_book.best_bid().unwrap().price, dec!(95021.0));
+    assert_eq!(byb_book.sequence, 9901);
+
+    // Direct-to-shard router dispatched ticks straight into mailbox without any broadcast loop!
+    assert_eq!(node.processed_ticks_total(), 3);
+    let shard_id = node.cluster.symbol_index.shard_for("BTC/USDT");
+    let drained = node.cluster.mailboxes()[shard_id].try_drain_batch(8);
+    assert_eq!(drained, vec!["BTC/USDT".to_string()]);
+}
+
+#[test]
+fn test_ws_symbol_sharding_fast_lane_and_chunk_cap() {
+    use cex_arbitrage_worker::market::{partition_ws_symbol_shards, MAX_SYMBOLS_PER_WS_SHARD};
+
+    let mut symbols = vec![
+        "BTC/USDT".to_string(),
+        "ETH/USDT".to_string(),
+        "SOL/USDT".to_string(),
+    ];
+    for idx in 0..55 {
+        symbols.push(format!("ALT{}/USDT", idx));
+    }
+
+    let shards = partition_ws_symbol_shards(&symbols);
+    assert_eq!(shards.len(), 3);
+    assert_eq!(
+        shards[0],
+        vec!["BTC/USDT", "ETH/USDT", "SOL/USDT"],
+        "Core high-liquidity pairs must be isolated on dedicated fast-lane shard 0"
+    );
+    assert_eq!(shards[1].len(), MAX_SYMBOLS_PER_WS_SHARD);
+    assert_eq!(shards[2].len(), 15);
+}
+
+#[test]
+fn test_non_vip_ws_trade_frames_and_http_prewarm_targets() {
+    use cex_arbitrage_worker::config::FeedMode;
+    use cex_arbitrage_worker::execution::live::sign_binance_query;
+    use cex_arbitrage_worker::execution::ws_trade::{
+        build_binance_ws_order_frame, build_bybit_ws_auth_frame, build_bybit_ws_order_frame,
+        build_okx_ws_login_frame, build_okx_ws_order_frame,
+    };
+    use cex_arbitrage_worker::types::{OrderRequest, OrderType, Side};
+
+    let req_spot = OrderRequest {
+        client_order_id: "arb-test-0001".to_string(),
+        exchange: ExchangeId::Binance,
+        symbol: "BTC/USDT".to_string(),
+        instrument: InstrumentType::Spot,
+        side: Side::Buy,
+        order_type: OrderType::Market,
+        quantity: dec!(0.05),
+        limit_price: Some(dec!(95000)),
+        is_rollback: false,
+    };
+
+    let bn_frame =
+        build_binance_ws_order_frame("req-bn-1", &req_spot, "bn_key", "bn_sec", 1752974767000);
+    assert_eq!(bn_frame["method"], "order.place");
+    let expected_sorted = "apiKey=bn_key&newClientOrderId=arb-test-0001&quantity=0.05&recvWindow=5000&side=BUY&symbol=BTCUSDT&timestamp=1752974767000&type=MARKET";
+    assert_eq!(
+        bn_frame["params"]["signature"].as_str().unwrap(),
+        sign_binance_query("bn_sec", expected_sorted)
+    );
+
+    let okx_login = build_okx_ws_login_frame("okx_k", "okx_s", "okx_p", 1752974767);
+    assert_eq!(okx_login["op"], "login");
+    let mut req_okx_perp = req_spot.clone();
+    req_okx_perp.exchange = ExchangeId::Okx;
+    req_okx_perp.instrument = InstrumentType::Perp;
+    let okx_perp_frame = build_okx_ws_order_frame("req-okx-2", &req_okx_perp);
+    assert_eq!(okx_perp_frame["op"], "order");
+    // 0.05 BTC / 0.01 BTC ctVal = 5 contracts on BTC-USDT-SWAP
+    assert_eq!(okx_perp_frame["args"][0]["sz"], "5");
+    assert!(okx_perp_frame["args"][0].get("tgtCcy").is_none());
+
+    let byb_auth = build_bybit_ws_auth_frame("byb_k", "byb_s", 1752974777000);
+    assert_eq!(byb_auth["op"], "auth");
+    let mut req_byb = req_spot;
+    req_byb.exchange = ExchangeId::Bybit;
+    let byb_order = build_bybit_ws_order_frame("req-byb-3", &req_byb, 1752974767000);
+    assert_eq!(byb_order["op"], "order.create");
+    assert_eq!(byb_order["args"][0]["marketUnit"], "baseCoin");
+
+    let mut cfg = SystemConfig::paper_sandbox_default();
+    cfg.feed_mode = FeedMode::Live;
+    let node = WorkerExecutionNode::from_system_config(cfg);
+    let prewarm_urls = node.live_executor.active_prewarm_urls();
+    assert!(prewarm_urls.iter().any(|u| u.ends_with("/api/v3/ping")));
+    assert!(prewarm_urls
+        .iter()
+        .any(|u| u.ends_with("/api/v5/public/time")));
+    assert!(prewarm_urls.iter().any(|u| u.ends_with("/v5/market/time")));
+}

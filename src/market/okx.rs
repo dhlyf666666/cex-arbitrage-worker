@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -6,52 +8,110 @@ use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
-use serde::Deserialize;
+use serde::de::{IgnoredAny, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::json;
+use serde_json::value::RawValue;
 use tokio::sync::watch;
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
 
 use crate::config::ExchangeEndpointConfig;
-use crate::market::store::MarketStore;
+use crate::market::connect_low_latency_ws;
+use crate::market::store::{BboUpdate, MarketStore};
 use crate::types::{
-    normalize_exchange_symbol, split_symbol, to_exchange_symbol, ExchangeId, FeedSource,
-    FundingRateTick, InstrumentType, OrderBookSnapshot, PriceLevel,
+    split_symbol, to_exchange_symbol, ExchangeId, FeedSource, FundingRateTick, InstrumentType,
+    OrderBookSnapshot, PriceLevel,
 };
 
-#[derive(Debug, Deserialize)]
-struct OkxPushEnvelope {
-    arg: Option<OkxArg>,
-    data: Option<Vec<serde_json::Value>>,
+const OKX_INITIAL_BACKOFF_SECS: u64 = 2;
+const OKX_MAX_BACKOFF_SECS: u64 = 30;
+const OKX_PING_INTERVAL_SECS: u64 = 20;
+
+/// 预构建的 OKX `instId` 常量元数据，实现热路径 `O(1)` 币对定位与张数换算。
+#[derive(Debug, Clone)]
+pub struct OkxInstrumentMeta {
+    pub symbol: String,
+    pub instrument: InstrumentType,
+    pub qty_multiplier: Decimal,
 }
 
 #[derive(Debug, Deserialize)]
-struct OkxArg {
-    channel: String,
-    #[serde(rename = "instId")]
-    inst_id: String,
+struct OkxPushEnvelopeBorrowed<'a> {
+    #[serde(borrow)]
+    arg: Option<OkxArgBorrowed<'a>>,
+    #[serde(borrow)]
+    data: Option<Vec<&'a RawValue>>,
 }
 
 #[derive(Debug, Deserialize)]
-struct OkxBookData {
-    #[serde(default)]
-    asks: Vec<Vec<String>>,
-    #[serde(default)]
-    bids: Vec<Vec<String>>,
+struct OkxArgBorrowed<'a> {
+    #[serde(borrow)]
+    channel: &'a str,
+    #[serde(borrow, rename = "instId")]
+    inst_id: &'a str,
+}
+
+/// 零拷贝读取 OKX 档位数组前两项 `["price", "qty", ...]` 并自动忽略后续订单数附加列。
+#[derive(Debug, Clone, Copy)]
+struct OkxBorrowedLevel<'a> {
+    price: &'a str,
+    qty: &'a str,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for OkxBorrowedLevel<'a> {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct LevelVisitor;
+
+        impl<'de> Visitor<'de> for LevelVisitor {
+            type Value = OkxBorrowedLevel<'de>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an OKX price level array starting with [price, qty, ...]")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let price: &'de str = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+                let qty: &'de str = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OkxBorrowedLevel { price, qty })
+            }
+        }
+
+        deserializer.deserialize_seq(LevelVisitor)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct OkxBookDataBorrowed<'a> {
+    #[serde(borrow, default)]
+    asks: Vec<OkxBorrowedLevel<'a>>,
+    #[serde(borrow, default)]
+    bids: Vec<OkxBorrowedLevel<'a>>,
     #[serde(rename = "seqId", default)]
     seq_id: i64,
 }
 
 #[derive(Debug, Deserialize)]
-struct OkxFundingData {
-    #[serde(rename = "fundingRate")]
-    funding_rate: String,
-    #[serde(rename = "fundingTime", default)]
-    funding_time: String,
+struct OkxFundingDataBorrowed<'a> {
+    #[serde(borrow, rename = "fundingRate")]
+    funding_rate: &'a str,
+    #[serde(borrow, rename = "fundingTime", default)]
+    funding_time: &'a str,
 }
 
-/// OKX USDT-margined SWAP contract face values (`ctVal`) in base asset units.
-fn okx_swap_contract_multiplier(symbol: &str) -> Decimal {
+/// OKX U 本位永续合约每张面值（`ctVal`）换算系数。
+pub fn okx_swap_contract_multiplier(symbol: &str) -> Decimal {
     let (base, _) = split_symbol(symbol).unwrap_or((symbol, "USDT"));
     match base {
         "BTC" => dec!(0.01),
@@ -61,14 +121,45 @@ fn okx_swap_contract_multiplier(symbol: &str) -> Decimal {
     }
 }
 
-fn parse_okx_levels(raw: &[Vec<String>], qty_multiplier: Decimal) -> Vec<PriceLevel> {
+/// 预构建 OKX `instId` 到标准币对、市场类型与张数乘数的 `O(1)` 映射表。
+pub fn build_okx_inst_lookup(
+    spot_symbols: &[String],
+    perp_symbols: &[String],
+) -> HashMap<String, OkxInstrumentMeta> {
+    let mut map = HashMap::with_capacity(spot_symbols.len() + perp_symbols.len());
+    for sym in spot_symbols {
+        let inst_id = to_exchange_symbol(ExchangeId::Okx, sym, InstrumentType::Spot);
+        map.insert(
+            inst_id,
+            OkxInstrumentMeta {
+                symbol: sym.clone(),
+                instrument: InstrumentType::Spot,
+                qty_multiplier: dec!(1),
+            },
+        );
+    }
+    for sym in perp_symbols {
+        let inst_id = to_exchange_symbol(ExchangeId::Okx, sym, InstrumentType::Perp);
+        map.insert(
+            inst_id,
+            OkxInstrumentMeta {
+                symbol: sym.clone(),
+                instrument: InstrumentType::Perp,
+                qty_multiplier: okx_swap_contract_multiplier(sym),
+            },
+        );
+    }
+    map
+}
+
+fn parse_okx_borrowed_levels(
+    raw: &[OkxBorrowedLevel<'_>],
+    qty_multiplier: Decimal,
+) -> Vec<PriceLevel> {
     raw.iter()
         .filter_map(|row| {
-            if row.len() < 2 {
-                return None;
-            }
-            let price = Decimal::from_str(&row[0]).ok()?;
-            let raw_qty = Decimal::from_str(&row[1]).ok()?;
+            let price = Decimal::from_str(row.price).ok()?;
+            let raw_qty = Decimal::from_str(row.qty).ok()?;
             let quantity = raw_qty * qty_multiplier;
             if price > Decimal::ZERO && quantity > Decimal::ZERO {
                 Some(PriceLevel { price, quantity })
@@ -79,6 +170,142 @@ fn parse_okx_levels(raw: &[Vec<String>], qty_multiplier: Decimal) -> Vec<PriceLe
         .collect()
 }
 
+/// 零拷贝解析单帧 OKX V5 推送报文（支持免 VIP 的 `10ms` `bbo-tbt`、`books5` 与 `funding-rate`）。
+pub fn ingest_okx_ws_frame(
+    text: &str,
+    inst_map: &HashMap<String, OkxInstrumentMeta>,
+    store: &MarketStore,
+    now_ms: i64,
+) -> bool {
+    if text == "pong" {
+        return false;
+    }
+    let Ok(env) = serde_json::from_str::<OkxPushEnvelopeBorrowed<'_>>(text) else {
+        return false;
+    };
+    let (Some(arg), Some(data_list)) = (env.arg, env.data) else {
+        return false;
+    };
+    let Some(first) = data_list.first() else {
+        return false;
+    };
+    let Some(meta) = inst_map.get(arg.inst_id) else {
+        return false;
+    };
+
+    match arg.channel {
+        "bbo-tbt" => apply_okx_bbo(first.get(), meta, store, now_ms),
+        "books5" => apply_okx_books5(first.get(), meta, store, now_ms),
+        "funding-rate" => apply_okx_funding(first.get(), meta, store, now_ms),
+        _ => false,
+    }
+}
+
+fn apply_okx_bbo(
+    raw_json: &str,
+    meta: &OkxInstrumentMeta,
+    store: &MarketStore,
+    now_ms: i64,
+) -> bool {
+    let Ok(book) = serde_json::from_str::<OkxBookDataBorrowed<'_>>(raw_json) else {
+        return false;
+    };
+    let (Some(b0), Some(a0)) = (book.bids.first(), book.asks.first()) else {
+        return false;
+    };
+    let (Ok(bid_p), Ok(bid_q), Ok(ask_p), Ok(ask_q)) = (
+        Decimal::from_str(b0.price),
+        Decimal::from_str(b0.qty),
+        Decimal::from_str(a0.price),
+        Decimal::from_str(a0.qty),
+    ) else {
+        return false;
+    };
+    store.update_bbo(BboUpdate {
+        exchange: ExchangeId::Okx,
+        symbol: &meta.symbol,
+        instrument: meta.instrument,
+        best_bid: PriceLevel::new(bid_p, bid_q * meta.qty_multiplier),
+        best_ask: PriceLevel::new(ask_p, ask_q * meta.qty_multiplier),
+        timestamp_ms: now_ms,
+        sequence: book.seq_id.max(0) as u64,
+    });
+    true
+}
+
+fn apply_okx_books5(
+    raw_json: &str,
+    meta: &OkxInstrumentMeta,
+    store: &MarketStore,
+    now_ms: i64,
+) -> bool {
+    let Ok(book) = serde_json::from_str::<OkxBookDataBorrowed<'_>>(raw_json) else {
+        return false;
+    };
+    let mut bids = parse_okx_borrowed_levels(&book.bids, meta.qty_multiplier);
+    let mut asks = parse_okx_borrowed_levels(&book.asks, meta.qty_multiplier);
+    if bids.is_empty() || asks.is_empty() {
+        return false;
+    }
+    bids.sort_by_key(|a| std::cmp::Reverse(a.price));
+    asks.sort_by_key(|a| a.price);
+    store.update_book(OrderBookSnapshot {
+        exchange: ExchangeId::Okx,
+        symbol: meta.symbol.clone(),
+        instrument: meta.instrument,
+        bids,
+        asks,
+        timestamp_ms: now_ms,
+        sequence: book.seq_id.max(0) as u64,
+        source: FeedSource::LiveWs,
+    });
+    true
+}
+
+fn apply_okx_funding(
+    raw_json: &str,
+    meta: &OkxInstrumentMeta,
+    store: &MarketStore,
+    now_ms: i64,
+) -> bool {
+    let Ok(fd) = serde_json::from_str::<OkxFundingDataBorrowed<'_>>(raw_json) else {
+        return false;
+    };
+    let Ok(rate) = Decimal::from_str(fd.funding_rate) else {
+        return false;
+    };
+    let next_ft = fd.funding_time.parse::<i64>().unwrap_or(0);
+    let ref_spot = store
+        .get_book(ExchangeId::Okx, &meta.symbol, InstrumentType::Spot)
+        .and_then(|b| b.mid_price())
+        .unwrap_or(dec!(0));
+    let ref_perp = store
+        .get_book(ExchangeId::Okx, &meta.symbol, InstrumentType::Perp)
+        .and_then(|b| b.mid_price())
+        .unwrap_or(ref_spot);
+
+    store.update_funding(FundingRateTick {
+        exchange: ExchangeId::Okx,
+        symbol: meta.symbol.clone(),
+        funding_rate: rate,
+        mark_price: ref_perp,
+        index_price: ref_spot,
+        next_funding_time_ms: next_ft,
+        timestamp_ms: now_ms,
+        source: FeedSource::LiveWs,
+    });
+    true
+}
+
+/// 单次 OKX WebSocket 会话订阅规格（收敛多参数，保持函数入参 `<= 5` 个）。
+struct OkxSessionSpec<'a> {
+    url: &'a str,
+    spot_symbols: &'a [String],
+    perp_symbols: &'a [String],
+    inst_map: &'a HashMap<String, OkxInstrumentMeta>,
+}
+
+/// 启动 OKX V5 公开低延迟行情流：同时订阅免 VIP 的 `10ms` `bbo-tbt` 逐笔顶层盘口与 `books5` 深度。
 pub async fn run_okx_feed(
     cfg: ExchangeEndpointConfig,
     spot_symbols: Vec<String>,
@@ -86,20 +313,19 @@ pub async fn run_okx_feed(
     store: MarketStore,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let mut backoff_secs = 2u64;
+    let inst_map = build_okx_inst_lookup(&spot_symbols, &perp_symbols);
+    let spec = OkxSessionSpec {
+        url: &cfg.spot_ws_url,
+        spot_symbols: &spot_symbols,
+        perp_symbols: &perp_symbols,
+        inst_map: &inst_map,
+    };
+    let mut backoff_secs = OKX_INITIAL_BACKOFF_SECS;
     loop {
         if *shutdown.borrow() {
             break;
         }
-        match connect_okx_once(
-            &cfg.spot_ws_url,
-            &spot_symbols,
-            &perp_symbols,
-            &store,
-            &mut shutdown,
-        )
-        .await
-        {
+        match connect_okx_once(&spec, &store, &mut shutdown).await {
             Ok(()) => break,
             Err(err) => {
                 let err_str = err.to_string();
@@ -114,44 +340,31 @@ pub async fn run_okx_feed(
                     _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
                     _ = shutdown.changed() => break,
                 }
-                backoff_secs = (backoff_secs * 2).min(30);
+                backoff_secs = (backoff_secs * 2).min(OKX_MAX_BACKOFF_SECS);
             }
         }
     }
 }
 
 async fn connect_okx_once(
-    url: &str,
-    spot_symbols: &[String],
-    perp_symbols: &[String],
+    spec: &OkxSessionSpec<'_>,
     store: &MarketStore,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<()> {
-    let (mut ws, _) = connect_async(url).await?;
+    let (mut ws, _) = connect_low_latency_ws(spec.url).await?;
     info!(
-        "Connected to OKX Public V5 WebSocket ({} spot, {} perp)",
-        spot_symbols.len(),
-        perp_symbols.len()
+        spot = spec.spot_symbols.len(),
+        perp = spec.perp_symbols.len(),
+        "Connected to OKX V5 low-latency WebSocket (TCP_NODELAY + 10ms bbo-tbt + books5)"
     );
 
-    let mut args = Vec::new();
-    for s in spot_symbols {
-        let inst_id = to_exchange_symbol(ExchangeId::Okx, s, InstrumentType::Spot);
-        args.push(json!({ "channel": "books5", "instId": inst_id }));
-    }
-    for s in perp_symbols {
-        let inst_id = to_exchange_symbol(ExchangeId::Okx, s, InstrumentType::Perp);
-        args.push(json!({ "channel": "books5", "instId": inst_id }));
-        args.push(json!({ "channel": "funding-rate", "instId": inst_id }));
-    }
+    let sub_args = build_okx_subscription_args(spec.spot_symbols, spec.perp_symbols);
+    ws.send(Message::Text(
+        json!({ "op": "subscribe", "args": sub_args }).to_string(),
+    ))
+    .await?;
 
-    let sub_msg = json!({
-        "op": "subscribe",
-        "args": args,
-    });
-    ws.send(Message::Text(sub_msg.to_string())).await?;
-
-    let mut ping_interval = tokio::time::interval(Duration::from_secs(20));
+    let mut ping_interval = tokio::time::interval(Duration::from_secs(OKX_PING_INTERVAL_SECS));
     ping_interval.tick().await;
 
     loop {
@@ -169,77 +382,8 @@ async fn connect_okx_once(
                 };
                 match msg? {
                     Message::Text(text) => {
-                        if text == "pong" {
-                            continue;
-                        }
-                        if let Ok(env) = serde_json::from_str::<OkxPushEnvelope>(&text) {
-                            let (Some(arg), Some(data_list)) = (env.arg, env.data) else {
-                                continue;
-                            };
-                            let Some(first) = data_list.into_iter().next() else {
-                                continue;
-                            };
-                            let is_perp = arg.inst_id.ends_with("-SWAP");
-                            let known = if is_perp { perp_symbols } else { spot_symbols };
-                            let Some(symbol) = normalize_exchange_symbol(&arg.inst_id, known) else {
-                                continue;
-                            };
-
-                            if arg.channel == "books5" {
-                                if let Ok(book) = serde_json::from_value::<OkxBookData>(first) {
-                                    let mult = if is_perp {
-                                        okx_swap_contract_multiplier(&symbol)
-                                    } else {
-                                        dec!(1)
-                                    };
-                                    let mut bids = parse_okx_levels(&book.bids, mult);
-                                    let mut asks = parse_okx_levels(&book.asks, mult);
-                                    bids.sort_by_key(|a| std::cmp::Reverse(a.price));
-                                    asks.sort_by_key(|a| a.price);
-                                    if !bids.is_empty() && !asks.is_empty() {
-                                        store.update_book(OrderBookSnapshot {
-                                            exchange: ExchangeId::Okx,
-                                            symbol,
-                                            instrument: if is_perp {
-                                                InstrumentType::Perp
-                                            } else {
-                                                InstrumentType::Spot
-                                            },
-                                            bids,
-                                            asks,
-                                            timestamp_ms: Utc::now().timestamp_millis(),
-                                            sequence: book.seq_id.max(0) as u64,
-                                            source: FeedSource::LiveWs,
-                                        });
-                                    }
-                                }
-                            } else if arg.channel == "funding-rate" {
-                                if let Ok(fd) = serde_json::from_value::<OkxFundingData>(first) {
-                                    if let Ok(rate) = Decimal::from_str(&fd.funding_rate) {
-                                        let next_ft = fd.funding_time.parse::<i64>().unwrap_or(0);
-                                        let ref_spot = store
-                                            .get_book(ExchangeId::Okx, &symbol, InstrumentType::Spot)
-                                            .and_then(|b| b.mid_price())
-                                            .unwrap_or(dec!(0));
-                                        let ref_perp = store
-                                            .get_book(ExchangeId::Okx, &symbol, InstrumentType::Perp)
-                                            .and_then(|b| b.mid_price())
-                                            .unwrap_or(ref_spot);
-
-                                        store.update_funding(FundingRateTick {
-                                            exchange: ExchangeId::Okx,
-                                            symbol,
-                                            funding_rate: rate,
-                                            mark_price: ref_perp,
-                                            index_price: ref_spot,
-                                            next_funding_time_ms: next_ft,
-                                            timestamp_ms: Utc::now().timestamp_millis(),
-                                            source: FeedSource::LiveWs,
-                                        });
-                                    }
-                                }
-                            }
-                        }
+                        let now_ms = Utc::now().timestamp_millis();
+                        let _ = ingest_okx_ws_frame(&text, spec.inst_map, store, now_ms);
                     }
                     Message::Ping(payload) => {
                         ws.send(Message::Pong(payload)).await?;
@@ -250,4 +394,23 @@ async fn connect_okx_once(
             }
         }
     }
+}
+
+fn build_okx_subscription_args(
+    spot_symbols: &[String],
+    perp_symbols: &[String],
+) -> Vec<serde_json::Value> {
+    let mut args = Vec::with_capacity(spot_symbols.len() * 2 + perp_symbols.len() * 3);
+    for sym in spot_symbols {
+        let inst_id = to_exchange_symbol(ExchangeId::Okx, sym, InstrumentType::Spot);
+        args.push(json!({ "channel": "bbo-tbt", "instId": inst_id }));
+        args.push(json!({ "channel": "books5", "instId": inst_id }));
+    }
+    for sym in perp_symbols {
+        let inst_id = to_exchange_symbol(ExchangeId::Okx, sym, InstrumentType::Perp);
+        args.push(json!({ "channel": "bbo-tbt", "instId": inst_id }));
+        args.push(json!({ "channel": "books5", "instId": inst_id }));
+        args.push(json!({ "channel": "funding-rate", "instId": inst_id }));
+    }
+    args
 }

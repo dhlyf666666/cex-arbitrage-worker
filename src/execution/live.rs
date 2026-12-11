@@ -18,14 +18,24 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Sha256;
 
+use crate::config::FeedMode;
 use crate::execution::portfolio::AccountPortfolio;
+use crate::execution::ws_trade::WsTradeMultiplexer;
 use crate::execution::ExchangeExecutor;
+use crate::market::okx::okx_swap_contract_multiplier;
 use crate::market::store::MarketStore;
 use crate::persistence::ConfigManager;
 use crate::types::{
     split_symbol, to_exchange_symbol, ExchangeId, InstrumentType, LegExecutionResult, OrderRequest,
     Side,
 };
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+const HTTP_ORDER_TIMEOUT_MS: u64 = 3_500;
+const HTTP_POOL_IDLE_SECS: u64 = 90;
+const HTTP_TCP_KEEPALIVE_SECS: u64 = 15;
+const HTTP_PREWARM_INTERVAL_SECS: u64 = 20;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -379,6 +389,7 @@ impl CredentialVault {
     }
 }
 
+/// 实盘多交易所执行引擎：优先路由至常驻鉴权 WebSocket 交易专线，并配备 `TCP_NODELAY` 常驻预热 HTTP 连接池。
 #[derive(Clone)]
 pub struct LiveRestExecutor {
     client: Client,
@@ -386,6 +397,7 @@ pub struct LiveRestExecutor {
     vault: CredentialVault,
     store: MarketStore,
     portfolio: AccountPortfolio,
+    ws_trade: WsTradeMultiplexer,
 }
 
 impl LiveRestExecutor {
@@ -396,20 +408,118 @@ impl LiveRestExecutor {
         portfolio: AccountPortfolio,
     ) -> Self {
         let client = Client::builder()
-            .timeout(Duration::from_millis(3_500))
-            .pool_idle_timeout(Duration::from_secs(60))
+            .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(HTTP_TCP_KEEPALIVE_SECS))
+            .timeout(Duration::from_millis(HTTP_ORDER_TIMEOUT_MS))
+            .pool_idle_timeout(Duration::from_secs(HTTP_POOL_IDLE_SECS))
+            .pool_max_idle_per_host(8)
             .build()
             .expect("failed to build reqwest client");
+        let ws_trade = WsTradeMultiplexer::new(config_mgr.clone(), vault.clone());
         Self {
             client,
             config_mgr,
             vault,
             store,
             portfolio,
+            ws_trade,
+        }
+    }
+
+    /// 收集当前已启用交易所的轻量心跳探针 URL，用于定期预热保持 TLS 连接池处于热就绪态。
+    pub fn active_prewarm_urls(&self) -> Vec<String> {
+        let cfg = self.config_mgr.get();
+        if cfg.feed_mode == FeedMode::Simulated {
+            return Vec::new();
+        }
+        let ex = &cfg.exchanges;
+        let mut urls = Vec::with_capacity(7);
+        if ex.binance.enabled {
+            urls.push(format!(
+                "{}/api/v3/ping",
+                ex.binance.spot_rest_url.trim_end_matches('/')
+            ));
+            urls.push(format!(
+                "{}/fapi/v1/ping",
+                ex.binance.perp_rest_url.trim_end_matches('/')
+            ));
+        }
+        if ex.okx.enabled {
+            urls.push(format!(
+                "{}/api/v5/public/time",
+                ex.okx.spot_rest_url.trim_end_matches('/')
+            ));
+        }
+        if ex.bybit.enabled {
+            urls.push(format!(
+                "{}/v5/market/time",
+                ex.bybit.spot_rest_url.trim_end_matches('/')
+            ));
+        }
+        if ex.astralx.enabled {
+            urls.push(format!(
+                "{}/openapi/v1/ping",
+                ex.astralx.spot_rest_url.trim_end_matches('/')
+            ));
+        }
+        if ex.hotcoin.enabled {
+            urls.push(format!(
+                "{}/v1/common/timestamp",
+                ex.hotcoin.spot_rest_url.trim_end_matches('/')
+            ));
+            urls.push(format!(
+                "{}/api/v1/perpetual/public/time",
+                ex.hotcoin.perp_rest_url.trim_end_matches('/')
+            ));
+        }
+        urls
+    }
+
+    /// 启动后台 `20s` TLS 连接池保活预热器与三大所常驻鉴权 WebSocket 交易专线，彻底消除首单冷启动握手延迟。
+    pub fn spawn_low_latency_daemons(
+        &self,
+        shutdown: watch::Receiver<bool>,
+    ) -> Vec<JoinHandle<()>> {
+        let mut handles = self.ws_trade.spawn_sessions(shutdown.clone());
+        let exec = self.clone();
+        let mut sd = shutdown;
+        handles.push(tokio::spawn(async move {
+            exec.warm_http_pool_once().await;
+            let mut ticker = tokio::time::interval(Duration::from_secs(HTTP_PREWARM_INTERVAL_SECS));
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = sd.changed() => break,
+                    _ = ticker.tick() => {
+                        exec.warm_http_pool_once().await;
+                    }
+                }
+            }
+        }));
+        handles
+    }
+
+    async fn warm_http_pool_once(&self) {
+        let urls = self.active_prewarm_urls();
+        let mut probes = Vec::with_capacity(urls.len());
+        for url in urls {
+            let client = self.client.clone();
+            probes.push(tokio::spawn(async move {
+                if let Ok(resp) = client.get(&url).send().await {
+                    // 必须读取完响应体 EOF，hyper/reqwest 才会将底层 TLS 连接归还至空闲复用池
+                    let _ = resp.bytes().await;
+                }
+            }));
+        }
+        for p in probes {
+            let _ = p.await;
         }
     }
 
     async fn place_binance(&self, req: &OrderRequest) -> Result<(String, Decimal, Decimal)> {
+        if let Some(ws_res) = self.ws_trade.try_place_order(req).await {
+            return ws_res;
+        }
         let creds = self.vault.get();
         let api_key = creds
             .binance_key
@@ -472,6 +582,9 @@ impl LiveRestExecutor {
     }
 
     async fn place_okx(&self, req: &OrderRequest) -> Result<(String, Decimal, Decimal)> {
+        if let Some(ws_res) = self.ws_trade.try_place_order(req).await {
+            return ws_res;
+        }
         let creds = self.vault.get();
         let api_key = creds.okx_key.as_deref().context("missing OKX_API_KEY")?;
         let secret = creds
@@ -485,24 +598,30 @@ impl LiveRestExecutor {
 
         let sys_cfg = self.config_mgr.get();
         let inst_id = to_exchange_symbol(ExchangeId::Okx, &req.symbol, req.instrument);
-        let td_mode = match req.instrument {
-            InstrumentType::Spot => "cash",
-            InstrumentType::Perp => "cross",
+        let (td_mode, sz_str) = match req.instrument {
+            InstrumentType::Spot => ("cash", req.quantity.normalize().to_string()),
+            InstrumentType::Perp => {
+                let mult = okx_swap_contract_multiplier(&req.symbol);
+                let contracts = (req.quantity / mult).floor().max(dec!(1));
+                ("cross", contracts.normalize().to_string())
+            }
         };
         let side = match req.side {
             Side::Buy => "buy",
             Side::Sell => "sell",
         };
 
-        let body_json = json!({
+        let mut body_json = json!({
             "instId": inst_id,
             "tdMode": td_mode,
             "clOrdId": req.client_order_id.replace('-', ""),
             "side": side,
             "ordType": "market",
-            "sz": req.quantity.normalize().to_string(),
-            "tgtCcy": "base_ccy"
+            "sz": sz_str,
         });
+        if req.instrument == InstrumentType::Spot {
+            body_json["tgtCcy"] = json!("base_ccy");
+        }
         let body_str = body_json.to_string();
         let path = "/api/v5/trade/order";
         let iso_ts = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
@@ -536,6 +655,9 @@ impl LiveRestExecutor {
     }
 
     async fn place_bybit(&self, req: &OrderRequest) -> Result<(String, Decimal, Decimal)> {
+        if let Some(ws_res) = self.ws_trade.try_place_order(req).await {
+            return ws_res;
+        }
         let creds = self.vault.get();
         let api_key = creds
             .bybit_key

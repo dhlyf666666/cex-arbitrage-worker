@@ -846,6 +846,27 @@ impl InstrumentCatalog {
         Ok(total)
     }
 
+    /// 异步拉取响应字节并将数 MB 的全市场规格 JSON 反序列化与构建移交至 `spawn_blocking` 独立线程池，严禁阻塞 Tokio 实时交易线程。
+    async fn fetch_and_parse_specs_blocking<F>(&self, url: &str, parser: F) -> Vec<InstrumentSpec>
+    where
+        F: FnOnce(&Value) -> Vec<InstrumentSpec> + Send + 'static,
+    {
+        let Ok(resp) = self.http.get(url).send().await else {
+            return Vec::new();
+        };
+        let Ok(bytes) = resp.bytes().await else {
+            return Vec::new();
+        };
+        tokio::task::spawn_blocking(move || {
+            let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+                return Vec::new();
+            };
+            parser(&val)
+        })
+        .await
+        .unwrap_or_default()
+    }
+
     async fn sync_okx_market(&self, instrument: InstrumentType) -> usize {
         let inst_type = match instrument {
             InstrumentType::Spot => "SPOT",
@@ -855,79 +876,11 @@ impl InstrumentCatalog {
             "https://www.okx.com/api/v5/public/instruments?instType={}",
             inst_type
         );
-        let Ok(resp) = self.http.get(&url).send().await else {
-            return 0;
-        };
-        let Ok(val) = resp.json::<Value>().await else {
-            return 0;
-        };
-        let Some(arr) = val["data"].as_array() else {
-            return 0;
-        };
-        let mut list = Vec::with_capacity(arr.len());
-        for item in arr {
-            if item["state"].as_str() != Some("live") {
-                continue;
-            }
-            let (base, quote, mult) = match instrument {
-                InstrumentType::Spot => (
-                    item["baseCcy"].as_str().unwrap_or("").to_uppercase(),
-                    item["quoteCcy"].as_str().unwrap_or("").to_uppercase(),
-                    dec!(1),
-                ),
-                InstrumentType::Perp => {
-                    if item["ctType"].as_str() != Some("linear") {
-                        continue;
-                    }
-                    let parts: Vec<&str> =
-                        item["instId"].as_str().unwrap_or("").split('-').collect();
-                    if parts.len() < 3 {
-                        continue;
-                    }
-                    let m = item["ctVal"]
-                        .as_str()
-                        .and_then(|s| Decimal::from_str(s).ok())
-                        .filter(|d| *d > Decimal::ZERO)
-                        .unwrap_or(dec!(1));
-                    (parts[0].to_uppercase(), parts[1].to_uppercase(), m)
-                }
-            };
-            if base.is_empty() || quote.is_empty() {
-                continue;
-            }
-            let tick = item["tickSz"]
-                .as_str()
-                .and_then(|s| Decimal::from_str(s).ok())
-                .filter(|d| *d > Decimal::ZERO)
-                .unwrap_or(dec!(0.0001));
-            let step = item["lotSz"]
-                .as_str()
-                .and_then(|s| Decimal::from_str(s).ok())
-                .filter(|d| *d > Decimal::ZERO)
-                .unwrap_or(dec!(1));
-            let min_q = item["minSz"]
-                .as_str()
-                .and_then(|s| Decimal::from_str(s).ok())
-                .filter(|d| *d > Decimal::ZERO)
-                .unwrap_or(step);
-            list.push(InstrumentSpec {
-                exchange: ExchangeId::Okx,
-                symbol: format!("{}/{}", base, quote),
-                instrument,
-                base_asset: base,
-                quote_asset: quote,
-                price_tick: tick,
-                qty_step: step,
-                min_qty: min_q,
-                min_notional_usd: dec!(5),
-                contract_multiplier: mult,
-                funding_interval_hours: 8,
-                deposit_enabled: true,
-                withdraw_enabled: true,
-                quote_deposit_enabled: true,
-                quote_withdraw_enabled: true,
-            });
-        }
+        let list = self
+            .fetch_and_parse_specs_blocking(&url, move |val| {
+                parse_worker_okx_symbols(val, instrument)
+            })
+            .await;
         self.replace_market_specs(ExchangeId::Okx, instrument, list)
     }
 
@@ -940,66 +893,11 @@ impl InstrumentCatalog {
             "https://api.bybit.com/v5/market/instruments-info?category={}&limit=1000",
             cat
         );
-        let Ok(resp) = self.http.get(&url).send().await else {
-            return 0;
-        };
-        let Ok(val) = resp.json::<Value>().await else {
-            return 0;
-        };
-        let Some(arr) = val["result"]["list"].as_array() else {
-            return 0;
-        };
-        let mut list = Vec::with_capacity(arr.len());
-        for item in arr {
-            if item["status"].as_str() != Some("Trading") {
-                continue;
-            }
-            if instrument == InstrumentType::Perp
-                && item["contractType"].as_str() != Some("LinearPerpetual")
-            {
-                continue;
-            }
-            let base = item["baseCoin"].as_str().unwrap_or("").to_uppercase();
-            let quote = item["quoteCoin"].as_str().unwrap_or("").to_uppercase();
-            if base.is_empty() || quote.is_empty() {
-                continue;
-            }
-            let tick = item["priceFilter"]["tickSize"]
-                .as_str()
-                .and_then(|s| Decimal::from_str(s).ok())
-                .filter(|d| *d > Decimal::ZERO)
-                .unwrap_or(dec!(0.0001));
-            let lot = &item["lotSizeFilter"];
-            let step = lot["qtyStep"]
-                .as_str()
-                .or_else(|| lot["basePrecision"].as_str())
-                .and_then(|s| Decimal::from_str(s).ok())
-                .filter(|d| *d > Decimal::ZERO)
-                .unwrap_or(dec!(0.001));
-            let min_q = lot["minOrderQty"]
-                .as_str()
-                .and_then(|s| Decimal::from_str(s).ok())
-                .filter(|d| *d > Decimal::ZERO)
-                .unwrap_or(step);
-            let f_hours = ((item["fundingInterval"].as_u64().unwrap_or(480) / 60).max(1)) as u32;
-            list.push(InstrumentSpec {
-                exchange: ExchangeId::Bybit,
-                symbol: format!("{}/{}", base, quote),
-                instrument,
-                base_asset: base,
-                quote_asset: quote,
-                price_tick: tick,
-                qty_step: step,
-                min_qty: min_q,
-                min_notional_usd: dec!(5),
-                contract_multiplier: dec!(1),
-                funding_interval_hours: f_hours,
-                deposit_enabled: true,
-                withdraw_enabled: true,
-                quote_deposit_enabled: true,
-                quote_withdraw_enabled: true,
-            });
-        }
+        let list = self
+            .fetch_and_parse_specs_blocking(&url, move |val| {
+                parse_worker_bybit_symbols(val, instrument)
+            })
+            .await;
         self.replace_market_specs(ExchangeId::Bybit, instrument, list)
     }
 
@@ -1008,17 +906,15 @@ impl InstrumentCatalog {
             "https://api.binance.com/api/v3/exchangeInfo?permissions=SPOT&symbolStatus=TRADING&showPermissionSets=false",
             "https://data-api.binance.vision/api/v3/exchangeInfo?permissions=SPOT&symbolStatus=TRADING&showPermissionSets=false",
         ];
-        for u in urls {
-            let Ok(resp) = self.http.get(u).send().await else {
-                continue;
-            };
-            let Ok(val) = resp.json::<Value>().await else {
-                continue;
-            };
-            let Some(arr) = val["symbols"].as_array() else {
-                continue;
-            };
-            let list = parse_worker_binance_symbols(arr, InstrumentType::Spot);
+        for url in urls {
+            let list = self
+                .fetch_and_parse_specs_blocking(url, |val| {
+                    val["symbols"]
+                        .as_array()
+                        .map(|arr| parse_worker_binance_symbols(arr, InstrumentType::Spot))
+                        .unwrap_or_default()
+                })
+                .await;
             if !list.is_empty() {
                 return self.replace_market_specs(ExchangeId::Binance, InstrumentType::Spot, list);
             }
@@ -1027,88 +923,211 @@ impl InstrumentCatalog {
     }
 
     async fn sync_binance_perp(&self) -> usize {
-        let Ok(resp) = self
-            .http
-            .get("https://fapi.binance.com/fapi/v1/exchangeInfo")
-            .send()
-            .await
-        else {
-            return 0;
-        };
-        let Ok(val) = resp.json::<Value>().await else {
-            return 0;
-        };
-        let Some(arr) = val["symbols"].as_array() else {
-            return 0;
-        };
-        let list = parse_worker_binance_symbols(arr, InstrumentType::Perp);
+        let list = self
+            .fetch_and_parse_specs_blocking(
+                "https://fapi.binance.com/fapi/v1/exchangeInfo",
+                |val| {
+                    val["symbols"]
+                        .as_array()
+                        .map(|arr| parse_worker_binance_symbols(arr, InstrumentType::Perp))
+                        .unwrap_or_default()
+                },
+            )
+            .await;
         self.replace_market_specs(ExchangeId::Binance, InstrumentType::Perp, list)
     }
 
     async fn sync_hotcoin_spot(&self) -> usize {
-        let Ok(resp) = self
-            .http
-            .get("https://api.hotcoinfin.com/v1/common/symbols")
-            .send()
-            .await
-        else {
-            return 0;
-        };
-        let Ok(val) = resp.json::<Value>().await else {
-            return 0;
-        };
-        let Some(arr) = val["data"].as_array() else {
-            return 0;
-        };
-        let mut list = Vec::with_capacity(arr.len());
-        for item in arr {
-            let state = item["state"].as_str().unwrap_or("enable");
-            if !state.eq_ignore_ascii_case("enable") && !state.eq_ignore_ascii_case("online") {
-                continue;
-            }
-            let b = item["baseCurrency"]
-                .as_str()
-                .unwrap_or("")
-                .trim()
-                .to_uppercase();
-            let q = item["quoteCurrency"]
-                .as_str()
-                .unwrap_or("")
-                .trim()
-                .to_uppercase();
-            if b.is_empty() || q.is_empty() {
-                continue;
-            }
-            let tick = Decimal::new(
-                1,
-                (item["pricePrecision"].as_u64().unwrap_or(4) as u32).min(10),
+        let list = self
+            .fetch_and_parse_specs_blocking(
+                "https://api.hotcoinfin.com/v1/common/symbols",
+                parse_worker_hotcoin_spot_symbols,
             )
-            .normalize();
-            let step = Decimal::new(
-                1,
-                (item["amountPrecision"].as_u64().unwrap_or(4) as u32).min(10),
-            )
-            .normalize();
-            list.push(InstrumentSpec {
-                exchange: ExchangeId::Hotcoin,
-                symbol: format!("{}/{}", b, q),
-                instrument: InstrumentType::Spot,
-                base_asset: b,
-                quote_asset: q,
-                price_tick: tick,
-                qty_step: step,
-                min_qty: step,
-                min_notional_usd: dec!(5),
-                contract_multiplier: dec!(1),
-                funding_interval_hours: 8,
-                deposit_enabled: true,
-                withdraw_enabled: true,
-                quote_deposit_enabled: true,
-                quote_withdraw_enabled: true,
-            });
-        }
+            .await;
         self.replace_market_specs(ExchangeId::Hotcoin, InstrumentType::Spot, list)
     }
+}
+
+fn parse_worker_okx_symbols(val: &Value, instrument: InstrumentType) -> Vec<InstrumentSpec> {
+    let Some(arr) = val["data"].as_array() else {
+        return Vec::new();
+    };
+    let mut list = Vec::with_capacity(arr.len());
+    for item in arr {
+        if item["state"].as_str() != Some("live") {
+            continue;
+        }
+        let (base, quote, mult) = match instrument {
+            InstrumentType::Spot => (
+                item["baseCcy"].as_str().unwrap_or("").to_uppercase(),
+                item["quoteCcy"].as_str().unwrap_or("").to_uppercase(),
+                dec!(1),
+            ),
+            InstrumentType::Perp => {
+                if item["ctType"].as_str() != Some("linear") {
+                    continue;
+                }
+                let parts: Vec<&str> = item["instId"].as_str().unwrap_or("").split('-').collect();
+                if parts.len() < 3 {
+                    continue;
+                }
+                let m = item["ctVal"]
+                    .as_str()
+                    .and_then(|s| Decimal::from_str(s).ok())
+                    .filter(|d| *d > Decimal::ZERO)
+                    .unwrap_or(dec!(1));
+                (parts[0].to_uppercase(), parts[1].to_uppercase(), m)
+            }
+        };
+        if base.is_empty() || quote.is_empty() {
+            continue;
+        }
+        let tick = item["tickSz"]
+            .as_str()
+            .and_then(|s| Decimal::from_str(s).ok())
+            .filter(|d| *d > Decimal::ZERO)
+            .unwrap_or(dec!(0.0001));
+        let step = item["lotSz"]
+            .as_str()
+            .and_then(|s| Decimal::from_str(s).ok())
+            .filter(|d| *d > Decimal::ZERO)
+            .unwrap_or(dec!(1));
+        let min_q = item["minSz"]
+            .as_str()
+            .and_then(|s| Decimal::from_str(s).ok())
+            .filter(|d| *d > Decimal::ZERO)
+            .unwrap_or(step);
+        list.push(InstrumentSpec {
+            exchange: ExchangeId::Okx,
+            symbol: format!("{}/{}", base, quote),
+            instrument,
+            base_asset: base,
+            quote_asset: quote,
+            price_tick: tick,
+            qty_step: step,
+            min_qty: min_q,
+            min_notional_usd: dec!(5),
+            contract_multiplier: mult,
+            funding_interval_hours: 8,
+            deposit_enabled: true,
+            withdraw_enabled: true,
+            quote_deposit_enabled: true,
+            quote_withdraw_enabled: true,
+        });
+    }
+    list
+}
+
+fn parse_worker_bybit_symbols(val: &Value, instrument: InstrumentType) -> Vec<InstrumentSpec> {
+    let Some(arr) = val["result"]["list"].as_array() else {
+        return Vec::new();
+    };
+    let mut list = Vec::with_capacity(arr.len());
+    for item in arr {
+        if item["status"].as_str() != Some("Trading") {
+            continue;
+        }
+        if instrument == InstrumentType::Perp
+            && item["contractType"].as_str() != Some("LinearPerpetual")
+        {
+            continue;
+        }
+        let base = item["baseCoin"].as_str().unwrap_or("").to_uppercase();
+        let quote = item["quoteCoin"].as_str().unwrap_or("").to_uppercase();
+        if base.is_empty() || quote.is_empty() {
+            continue;
+        }
+        let tick = item["priceFilter"]["tickSize"]
+            .as_str()
+            .and_then(|s| Decimal::from_str(s).ok())
+            .filter(|d| *d > Decimal::ZERO)
+            .unwrap_or(dec!(0.0001));
+        let lot = &item["lotSizeFilter"];
+        let step = lot["qtyStep"]
+            .as_str()
+            .or_else(|| lot["basePrecision"].as_str())
+            .and_then(|s| Decimal::from_str(s).ok())
+            .filter(|d| *d > Decimal::ZERO)
+            .unwrap_or(dec!(0.001));
+        let min_q = lot["minOrderQty"]
+            .as_str()
+            .and_then(|s| Decimal::from_str(s).ok())
+            .filter(|d| *d > Decimal::ZERO)
+            .unwrap_or(step);
+        let f_hours = ((item["fundingInterval"].as_u64().unwrap_or(480) / 60).max(1)) as u32;
+        list.push(InstrumentSpec {
+            exchange: ExchangeId::Bybit,
+            symbol: format!("{}/{}", base, quote),
+            instrument,
+            base_asset: base,
+            quote_asset: quote,
+            price_tick: tick,
+            qty_step: step,
+            min_qty: min_q,
+            min_notional_usd: dec!(5),
+            contract_multiplier: dec!(1),
+            funding_interval_hours: f_hours,
+            deposit_enabled: true,
+            withdraw_enabled: true,
+            quote_deposit_enabled: true,
+            quote_withdraw_enabled: true,
+        });
+    }
+    list
+}
+
+fn parse_worker_hotcoin_spot_symbols(val: &Value) -> Vec<InstrumentSpec> {
+    let Some(arr) = val["data"].as_array() else {
+        return Vec::new();
+    };
+    let mut list = Vec::with_capacity(arr.len());
+    for item in arr {
+        let state = item["state"].as_str().unwrap_or("enable");
+        if !state.eq_ignore_ascii_case("enable") && !state.eq_ignore_ascii_case("online") {
+            continue;
+        }
+        let b = item["baseCurrency"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_uppercase();
+        let q = item["quoteCurrency"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_uppercase();
+        if b.is_empty() || q.is_empty() {
+            continue;
+        }
+        let tick = Decimal::new(
+            1,
+            (item["pricePrecision"].as_u64().unwrap_or(4) as u32).min(10),
+        )
+        .normalize();
+        let step = Decimal::new(
+            1,
+            (item["amountPrecision"].as_u64().unwrap_or(4) as u32).min(10),
+        )
+        .normalize();
+        list.push(InstrumentSpec {
+            exchange: ExchangeId::Hotcoin,
+            symbol: format!("{}/{}", b, q),
+            instrument: InstrumentType::Spot,
+            base_asset: b,
+            quote_asset: q,
+            price_tick: tick,
+            qty_step: step,
+            min_qty: step,
+            min_notional_usd: dec!(5),
+            contract_multiplier: dec!(1),
+            funding_interval_hours: 8,
+            deposit_enabled: true,
+            withdraw_enabled: true,
+            quote_deposit_enabled: true,
+            quote_withdraw_enabled: true,
+        });
+    }
+    list
 }
 
 /// 解析 Binance 现货或永续 `symbols` 数组为 `InstrumentSpec` 列表。

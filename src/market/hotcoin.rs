@@ -9,10 +9,11 @@ use rust_decimal::prelude::FromPrimitive;
 use rust_decimal::Decimal;
 use serde_json::{json, Value};
 use tokio::sync::watch;
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
 
 use crate::config::ExchangeEndpointConfig;
+use crate::market::connect_low_latency_ws;
 use crate::market::store::MarketStore;
 use crate::types::{
     normalize_exchange_symbol, to_exchange_symbol, ExchangeId, FeedSource, FundingRateTick,
@@ -635,7 +636,7 @@ async fn connect_hotcoin_once(
     store: &MarketStore,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<()> {
-    let (ws_stream, _) = connect_async(url).await?;
+    let (ws_stream, _) = connect_low_latency_ws(url).await?;
     info!(
         "Connected to Hotcoin {} WebSocket ({} pairs)",
         instrument,

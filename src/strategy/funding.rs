@@ -32,6 +32,17 @@ impl FundingRateStrategy {
         exchanges: &ExchangesConfig,
         now_ms: i64,
     ) -> Vec<ArbitrageOpportunity> {
+        Self::evaluate_for_symbols(cfg, &cfg.symbols, store, exchanges, now_ms)
+    }
+
+    /// 针对脏币对切片直接评估期现资金费率机会，避免热路径克隆 `FundingStrategyConfig`。
+    pub fn evaluate_for_symbols(
+        cfg: &FundingStrategyConfig,
+        symbols: &[String],
+        store: &MarketStore,
+        exchanges: &ExchangesConfig,
+        now_ms: i64,
+    ) -> Vec<ArbitrageOpportunity> {
         let mut opportunities = Vec::new();
         let target_quote = cfg.target_notional_usd;
         if target_quote <= Decimal::ZERO {
@@ -39,7 +50,7 @@ impl FundingRateStrategy {
         }
 
         for ex in exchanges.enabled_exchanges() {
-            for symbol in &cfg.symbols {
+            for symbol in symbols {
                 let Some(funding) = store.get_funding(ex, symbol) else {
                     continue;
                 };

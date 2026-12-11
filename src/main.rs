@@ -197,6 +197,7 @@ async fn main() -> Result<()> {
         }
     });
     let runtime_handle = node.spawn_runtime_loop(shutdown_rx.clone());
+    let exec_daemon_handles = node.spawn_execution_daemons(shutdown_rx.clone());
     let agent_handle = spawn_worker_control_agent(
         WorkerAgentConfig {
             node_id: args.node_id.clone(),
@@ -239,6 +240,9 @@ async fn main() -> Result<()> {
     let _ = agent_handle.await;
     let _ = runtime_handle.await;
     let _ = cat_handle.await;
+    for h in exec_daemon_handles {
+        let _ = h.await;
+    }
     for h in feed_handles {
         let _ = h.await;
     }

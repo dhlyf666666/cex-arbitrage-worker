@@ -128,7 +128,7 @@ impl StrategyEngine {
     ) -> (Vec<ArbitrageOpportunity>, Vec<(String, String)>) {
         let index = &cluster.symbol_index;
         let sandbox = &cluster.sandbox;
-        let sys_cfg = self.config_mgr.get();
+        let sys_cfg = self.config_mgr.get_arc();
         let mut all_opps = Vec::new();
         let mut caught_panics: Vec<(String, String)> = Vec::new();
         let mut touched_triangle_indices: HashSet<usize> = HashSet::new();
@@ -141,7 +141,7 @@ impl StrategyEngine {
 
         for sym in dirty_symbols {
             if let Some(route) = index.lookup(sym) {
-                for &t_idx in &route.triangle_indices {
+                for &t_idx in route.triangle_indices.iter() {
                     touched_triangle_indices.insert(t_idx);
                 }
             }
@@ -149,13 +149,11 @@ impl StrategyEngine {
 
         if !usdt_dirty.is_empty() {
             if sys_cfg.strategies.spatial.enabled {
-                let mut sub_cfg = sys_cfg.strategies.spatial.clone();
-                sub_cfg.symbols = usdt_dirty.clone();
                 match sandbox.execute_isolated("core-spatial", "Cross-CEX Spatial Engine", || {
-                    SpatialArbitrageStrategy::evaluate_with_config(
-                        &sub_cfg,
+                    SpatialArbitrageStrategy::evaluate_for_symbols(
+                        &sys_cfg,
+                        &usdt_dirty,
                         store,
-                        &sys_cfg.exchanges,
                         portfolio,
                         now_ms,
                     )
@@ -167,11 +165,10 @@ impl StrategyEngine {
             }
 
             if sys_cfg.strategies.funding.enabled {
-                let mut sub_cfg = sys_cfg.strategies.funding.clone();
-                sub_cfg.symbols = usdt_dirty.clone();
                 match sandbox.execute_isolated("core-funding", "Spot-Perp Funding Engine", || {
-                    FundingRateStrategy::evaluate_with_config(
-                        &sub_cfg,
+                    FundingRateStrategy::evaluate_for_symbols(
+                        &sys_cfg.strategies.funding,
+                        &usdt_dirty,
                         store,
                         &sys_cfg.exchanges,
                         now_ms,
@@ -206,19 +203,18 @@ impl StrategyEngine {
         }
 
         if sys_cfg.strategies.triangular.enabled && !touched_triangle_indices.is_empty() {
-            let active_cycles: Vec<TriangularCycleConfig> = touched_triangle_indices
+            let active_cycles: Vec<&TriangularCycleConfig> = touched_triangle_indices
                 .into_iter()
-                .filter_map(|idx| discovered_cycles.get(idx).cloned())
+                .filter_map(|idx| discovered_cycles.get(idx))
                 .collect();
             if !active_cycles.is_empty() {
-                let mut tri_cfg = sys_cfg.strategies.triangular.clone();
-                tri_cfg.cycles = active_cycles;
                 match sandbox.execute_isolated(
                     "core-triangular",
                     "Auto-Graph Triangular Engine",
                     || {
-                        TriangularArbitrageStrategy::evaluate_with_config(
-                            &tri_cfg,
+                        TriangularArbitrageStrategy::evaluate_for_cycles(
+                            &sys_cfg.strategies.triangular,
+                            &active_cycles,
                             store,
                             &sys_cfg.exchanges,
                             now_ms,

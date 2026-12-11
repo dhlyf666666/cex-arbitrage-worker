@@ -1,35 +1,58 @@
-use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 use arb_types::{SandboxStatus, StrategySandboxSnapshot};
 use dashmap::DashMap;
-use parking_lot::Mutex;
+use parking_lot::RwLock;
 
-struct SandboxTelemetry {
+const LATENCY_RING_SIZE: usize = 64;
+const STATUS_HEALTHY: u8 = 0;
+const STATUS_THROTTLED_SLA: u8 = 1;
+const STATUS_QUARANTINED_SLA: u8 = 2;
+const STATUS_QUARANTINED_PANIC: u8 = 3;
+
+fn encode_status(status: SandboxStatus) -> u8 {
+    match status {
+        SandboxStatus::Healthy => STATUS_HEALTHY,
+        SandboxStatus::ThrottledSla => STATUS_THROTTLED_SLA,
+        SandboxStatus::QuarantinedLatencySla => STATUS_QUARANTINED_SLA,
+        SandboxStatus::QuarantinedPanic => STATUS_QUARANTINED_PANIC,
+    }
+}
+
+fn decode_status(code: u8) -> SandboxStatus {
+    match code {
+        STATUS_THROTTLED_SLA => SandboxStatus::ThrottledSla,
+        STATUS_QUARANTINED_SLA => SandboxStatus::QuarantinedLatencySla,
+        STATUS_QUARANTINED_PANIC => SandboxStatus::QuarantinedPanic,
+        _ => SandboxStatus::Healthy,
+    }
+}
+
+struct SandboxMeta {
     label: String,
-    status: SandboxStatus,
-    consecutive_sla_breaches: u32,
-    latencies_us: VecDeque<u64>,
-    max_eval_us: u64,
     last_error: Option<String>,
 }
 
 struct SandboxEntry {
     strategy_id: String,
+    status_code: AtomicU8,
     sla_budget_us: AtomicU64,
     evaluations_total: AtomicU64,
     panics_caught_total: AtomicU64,
     sla_breaches_total: AtomicU64,
+    consecutive_sla_breaches: AtomicU32,
     last_eval_us: AtomicU64,
+    max_eval_us: AtomicU64,
+    ring_cursor: AtomicU64,
+    latencies_ring: [AtomicU64; LATENCY_RING_SIZE],
     arm_panic_drill: AtomicBool,
-    inner: Mutex<SandboxTelemetry>,
+    meta: RwLock<SandboxMeta>,
 }
 
-/// Supervises all running strategy instances with `catch_unwind` panic containment and
-/// microsecond latency SLA circuit breakers so one runaway or crashing strategy NEVER impacts other strategies.
+/// 无锁热路径策略隔离沙箱监督器：通过 `catch_unwind` 隔离崩溃，并使用原子环形缓冲统计微秒级耗时，彻底消除多分片并发评估时的互斥锁争用。
 #[derive(Clone)]
 pub struct StrategySandboxSupervisor {
     entries: Arc<DashMap<String, Arc<SandboxEntry>>>,
@@ -51,45 +74,40 @@ impl StrategySandboxSupervisor {
     }
 
     pub fn ensure_registered(&self, strategy_id: &str, label: &str) {
-        if let Some(existing) = self.entries.get(strategy_id) {
-            let mut g = existing.inner.lock();
-            if g.label != label && !label.is_empty() {
-                g.label = label.to_string();
-            }
+        if self.entries.contains_key(strategy_id) {
             return;
         }
+        let ring = std::array::from_fn(|_| AtomicU64::new(0));
         let entry = Arc::new(SandboxEntry {
             strategy_id: strategy_id.to_string(),
+            status_code: AtomicU8::new(STATUS_HEALTHY),
             sla_budget_us: AtomicU64::new(self.default_sla_budget_us),
             evaluations_total: AtomicU64::new(0),
             panics_caught_total: AtomicU64::new(0),
             sla_breaches_total: AtomicU64::new(0),
+            consecutive_sla_breaches: AtomicU32::new(0),
             last_eval_us: AtomicU64::new(0),
+            max_eval_us: AtomicU64::new(0),
+            ring_cursor: AtomicU64::new(0),
+            latencies_ring: ring,
             arm_panic_drill: AtomicBool::new(false),
-            inner: Mutex::new(SandboxTelemetry {
+            meta: RwLock::new(SandboxMeta {
                 label: label.to_string(),
-                status: SandboxStatus::Healthy,
-                consecutive_sla_breaches: 0,
-                latencies_us: VecDeque::with_capacity(64),
-                max_eval_us: 0,
                 last_error: None,
             }),
         });
-        self.entries.insert(strategy_id.to_string(), entry);
+        self.entries.entry(strategy_id.to_string()).or_insert(entry);
     }
 
     pub fn is_runnable(&self, strategy_id: &str) -> bool {
         let Some(entry) = self.entries.get(strategy_id) else {
             return true;
         };
-        let status = entry.inner.lock().status;
-        !matches!(
-            status,
-            SandboxStatus::QuarantinedPanic | SandboxStatus::QuarantinedLatencySla
-        )
+        let code = entry.status_code.load(Ordering::Relaxed);
+        code != STATUS_QUARANTINED_PANIC && code != STATUS_QUARANTINED_SLA
     }
 
-    /// Arms a one-shot simulated panic inside `strategy_id` to demonstrate live `catch_unwind` isolation.
+    /// 注入单次故障演练崩溃标记，用于在线验证 `catch_unwind` 沙箱隔离能力。
     pub fn arm_fault_drill(&self, strategy_id: &str, label: &str) {
         self.ensure_registered(strategy_id, label);
         if let Some(entry) = self.entries.get(strategy_id) {
@@ -102,15 +120,13 @@ impl StrategySandboxSupervisor {
             return false;
         };
         entry.arm_panic_drill.store(false, Ordering::SeqCst);
-        let mut g = entry.inner.lock();
-        g.status = SandboxStatus::Healthy;
-        g.consecutive_sla_breaches = 0;
-        g.last_error = None;
+        entry.status_code.store(STATUS_HEALTHY, Ordering::Relaxed);
+        entry.consecutive_sla_breaches.store(0, Ordering::Relaxed);
+        entry.meta.write().last_error = None;
         true
     }
 
-    /// Runs `f` inside a panic-contained, SLA-timed sandbox.
-    /// Returns `Err(panic_reason)` if quarantined or caught a panic; `Ok(R)` on normal completion.
+    /// 在零互斥锁争用的崩溃隔离与微秒级 SLA 计时沙箱内执行策略闭包。
     pub fn execute_isolated<F, R>(
         &self,
         strategy_id: &str,
@@ -120,17 +136,17 @@ impl StrategySandboxSupervisor {
     where
         F: FnOnce() -> R,
     {
-        self.ensure_registered(strategy_id, label);
-        let entry = Arc::clone(self.entries.get(strategy_id).expect("registered").value());
-
-        {
-            let status = entry.inner.lock().status;
-            if matches!(
-                status,
-                SandboxStatus::QuarantinedPanic | SandboxStatus::QuarantinedLatencySla
-            ) {
-                return Ok(None);
+        let entry = match self.entries.get(strategy_id) {
+            Some(existing) => Arc::clone(existing.value()),
+            None => {
+                self.ensure_registered(strategy_id, label);
+                Arc::clone(self.entries.get(strategy_id).expect("registered").value())
             }
+        };
+
+        let cur_status = entry.status_code.load(Ordering::Relaxed);
+        if cur_status == STATUS_QUARANTINED_PANIC || cur_status == STATUS_QUARANTINED_SLA {
+            return Ok(None);
         }
 
         let started = Instant::now();
@@ -152,50 +168,71 @@ impl StrategySandboxSupervisor {
 
         match outcome {
             Ok(val) => {
-                let budget = entry.sla_budget_us.load(Ordering::Relaxed);
-                let mut g = entry.inner.lock();
-                if g.latencies_us.len() >= 64 {
-                    g.latencies_us.pop_front();
-                }
-                g.latencies_us.push_back(elapsed_us);
-                if elapsed_us > g.max_eval_us {
-                    g.max_eval_us = elapsed_us;
-                }
-                if elapsed_us > budget {
-                    entry.sla_breaches_total.fetch_add(1, Ordering::Relaxed);
-                    g.consecutive_sla_breaches += 1;
-                    if g.consecutive_sla_breaches >= 8 {
-                        g.status = SandboxStatus::QuarantinedLatencySla;
-                        g.last_error = Some(format!(
-                            "Auto-quarantined: 8 consecutive evals exceeded {} µs SLA budget (last={} µs)",
-                            budget, elapsed_us
-                        ));
-                    } else if g.consecutive_sla_breaches >= 3 {
-                        g.status = SandboxStatus::ThrottledSla;
-                    }
-                } else {
-                    g.consecutive_sla_breaches = 0;
-                    if g.status == SandboxStatus::ThrottledSla {
-                        g.status = SandboxStatus::Healthy;
-                    }
-                }
+                Self::record_normal_completion(&entry, elapsed_us);
                 Ok(Some(val))
             }
-            Err(payload) => {
-                entry.panics_caught_total.fetch_add(1, Ordering::Relaxed);
-                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
-                    (*s).to_string()
-                } else if let Some(s) = payload.downcast_ref::<String>() {
-                    s.clone()
-                } else {
-                    "Unknown strategy thread panic".to_string()
-                };
-                let mut g = entry.inner.lock();
-                g.status = SandboxStatus::QuarantinedPanic;
-                g.last_error = Some(msg.clone());
-                Err(msg)
-            }
+            Err(payload) => Err(Self::record_panic_quarantine(&entry, payload)),
         }
+    }
+
+    #[inline]
+    fn record_normal_completion(entry: &SandboxEntry, elapsed_us: u64) {
+        let slot = (entry.ring_cursor.fetch_add(1, Ordering::Relaxed) as usize) % LATENCY_RING_SIZE;
+        entry.latencies_ring[slot].store(elapsed_us.max(1), Ordering::Relaxed);
+        entry.max_eval_us.fetch_max(elapsed_us, Ordering::Relaxed);
+
+        let budget = entry.sla_budget_us.load(Ordering::Relaxed);
+        if elapsed_us > budget {
+            entry.sla_breaches_total.fetch_add(1, Ordering::Relaxed);
+            let consec = entry
+                .consecutive_sla_breaches
+                .fetch_add(1, Ordering::Relaxed)
+                + 1;
+            if consec >= 8 {
+                entry.status_code.store(
+                    encode_status(SandboxStatus::QuarantinedLatencySla),
+                    Ordering::Relaxed,
+                );
+                entry.meta.write().last_error = Some(format!(
+                    "Auto-quarantined: 8 consecutive evals exceeded {} µs SLA budget (last={} µs)",
+                    budget, elapsed_us
+                ));
+            } else if consec >= 3 {
+                let _ = entry.status_code.compare_exchange(
+                    STATUS_HEALTHY,
+                    STATUS_THROTTLED_SLA,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+            }
+        } else {
+            entry.consecutive_sla_breaches.store(0, Ordering::Relaxed);
+            let _ = entry.status_code.compare_exchange(
+                STATUS_THROTTLED_SLA,
+                STATUS_HEALTHY,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    fn record_panic_quarantine(
+        entry: &SandboxEntry,
+        payload: Box<dyn std::any::Any + Send>,
+    ) -> String {
+        entry.panics_caught_total.fetch_add(1, Ordering::Relaxed);
+        let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = payload.downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "Unknown strategy thread panic".to_string()
+        };
+        entry
+            .status_code
+            .store(STATUS_QUARANTINED_PANIC, Ordering::Relaxed);
+        entry.meta.write().last_error = Some(msg.clone());
+        msg
     }
 
     pub fn snapshots(&self) -> Vec<StrategySandboxSnapshot> {
@@ -204,27 +241,32 @@ impl StrategySandboxSupervisor {
             .iter()
             .map(|item| {
                 let e = item.value();
-                let g = e.inner.lock();
-                let p99 = if g.latencies_us.is_empty() {
+                let filled =
+                    (e.ring_cursor.load(Ordering::Relaxed) as usize).min(LATENCY_RING_SIZE);
+                let p99 = if filled == 0 {
                     0
                 } else {
-                    let mut sorted: Vec<u64> = g.latencies_us.iter().copied().collect();
-                    sorted.sort_unstable();
-                    let idx = ((sorted.len() * 99) / 100).min(sorted.len() - 1);
-                    sorted[idx]
+                    let mut samples: Vec<u64> = e.latencies_ring[..filled]
+                        .iter()
+                        .map(|a| a.load(Ordering::Relaxed))
+                        .collect();
+                    samples.sort_unstable();
+                    let idx = ((samples.len() * 99) / 100).min(samples.len() - 1);
+                    samples[idx]
                 };
+                let meta = e.meta.read();
                 StrategySandboxSnapshot {
                     strategy_id: e.strategy_id.clone(),
-                    label: g.label.clone(),
-                    status: g.status,
+                    label: meta.label.clone(),
+                    status: decode_status(e.status_code.load(Ordering::Relaxed)),
                     evaluations_total: e.evaluations_total.load(Ordering::Relaxed),
                     panics_caught_total: e.panics_caught_total.load(Ordering::Relaxed),
                     sla_breaches_total: e.sla_breaches_total.load(Ordering::Relaxed),
                     sla_budget_us: e.sla_budget_us.load(Ordering::Relaxed),
                     last_eval_us: e.last_eval_us.load(Ordering::Relaxed),
                     p99_eval_us: p99,
-                    max_eval_us: g.max_eval_us,
-                    last_error: g.last_error.clone(),
+                    max_eval_us: e.max_eval_us.load(Ordering::Relaxed),
+                    last_error: meta.last_error.clone(),
                 }
             })
             .collect();
