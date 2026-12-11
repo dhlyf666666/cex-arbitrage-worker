@@ -552,8 +552,9 @@ impl LiveRestExecutor {
         }
     }
 
-    async fn place_binance(&self, req: &OrderRequest) -> Result<(String, Decimal, Decimal)> {
-        if let Some(ws_res) = self.ws_trade.try_place_order(req).await {
+    async fn place_binance(&self, raw_req: &OrderRequest) -> Result<(String, Decimal, Decimal)> {
+        let req = self.quantize_binance_order_request(raw_req).await?;
+        if let Some(ws_res) = self.ws_trade.try_place_order(&req).await {
             return ws_res;
         }
         let creds = self.vault.get();
@@ -1322,6 +1323,136 @@ impl LiveRestExecutor {
             (Side::Sell, _) => book.best_bid().context("empty bid")?.price * dec!(0.995),
         };
         Ok(base_px)
+    }
+
+    /// 按币安现货或 U 本位永续合约 `exchangeInfo` 精度过滤器量化下单数量与限价，防止触发 `-1111 Precision` 拒单。
+    async fn quantize_binance_order_request(&self, raw: &OrderRequest) -> Result<OrderRequest> {
+        let sys_cfg = self.config_mgr.get();
+        let base_url = match raw.instrument {
+            InstrumentType::Spot => sys_cfg.exchanges.binance.spot_rest_url.as_str(),
+            InstrumentType::Perp => sys_cfg.exchanges.binance.perp_rest_url.as_str(),
+        };
+        let ex_sym = to_exchange_symbol(ExchangeId::Binance, &raw.symbol, raw.instrument);
+        let Some(flt) =
+            resolve_worker_bn_symbol_filter(&self.client, base_url, raw.instrument, &ex_sym).await
+        else {
+            return Ok(raw.clone());
+        };
+        let qty = quantize_down_to_step(raw.quantity, flt.step_size);
+        if qty <= Decimal::ZERO || qty < flt.min_qty {
+            anyhow::bail!(
+                "Binance quantized qty {} below minQty {} for {}",
+                qty,
+                flt.min_qty,
+                ex_sym
+            );
+        }
+        let limit_price = raw
+            .limit_price
+            .filter(|p| *p > Decimal::ZERO)
+            .map(|px| quantize_price_to_tick(px, flt.tick_size, raw.side, raw.order_type));
+        let mut out = raw.clone();
+        out.quantity = qty;
+        out.limit_price = limit_price;
+        Ok(out)
+    }
+
+    /// 在实盘发单前将双腿同币对套利单统一向下对齐至双所共同最小步长（粗粒度步长），并预检双边交易所最小名义金额门槛，消除单腿成交另一腿因精度或最小金额被拒的风险。
+    pub async fn align_live_opportunity_lots(
+        &self,
+        opp: &mut crate::types::ArbitrageOpportunity,
+    ) -> bool {
+        if opp.legs.is_empty() {
+            return false;
+        }
+        let sys_cfg = self.config_mgr.get();
+        let mut common_step = dec!(0.000001);
+        let mut min_qty_floor = Decimal::ZERO;
+        let mut min_notional_floor = Decimal::ZERO;
+
+        for leg in &opp.legs {
+            let (step, min_qty, min_notional) = self
+                .resolve_venue_lot_constraints(&sys_cfg, leg.exchange, leg.instrument, &leg.symbol)
+                .await;
+            if step > common_step {
+                common_step = step;
+            }
+            if min_qty > min_qty_floor {
+                min_qty_floor = min_qty;
+            }
+            if min_notional > min_notional_floor {
+                min_notional_floor = min_notional;
+            }
+        }
+
+        if opp.legs.len() == 2 && opp.legs[0].symbol == opp.legs[1].symbol {
+            let raw_qty = opp.legs[0].quantity.min(opp.legs[1].quantity);
+            let aligned_qty = quantize_down_to_step(raw_qty, common_step);
+            if aligned_qty <= Decimal::ZERO || aligned_qty < min_qty_floor {
+                return false;
+            }
+            for leg in &mut opp.legs {
+                if leg.expected_price > Decimal::ZERO
+                    && aligned_qty * leg.expected_price < min_notional_floor
+                {
+                    return false;
+                }
+                leg.quantity = aligned_qty;
+            }
+            if opp.legs[0].expected_price > Decimal::ZERO {
+                opp.notional_usd = (aligned_qty * opp.legs[0].expected_price).round_dp(2);
+            }
+        }
+        true
+    }
+
+    /// 查询单腿所在交易所的 `(数量步长, 最小下单量, 最小名义金额 USD)` 约束。
+    async fn resolve_venue_lot_constraints(
+        &self,
+        sys_cfg: &crate::config::SystemConfig,
+        exchange: ExchangeId,
+        instrument: InstrumentType,
+        symbol: &str,
+    ) -> (Decimal, Decimal, Decimal) {
+        match exchange {
+            ExchangeId::Binance => {
+                let base_url = match instrument {
+                    InstrumentType::Spot => sys_cfg.exchanges.binance.spot_rest_url.as_str(),
+                    InstrumentType::Perp => sys_cfg.exchanges.binance.perp_rest_url.as_str(),
+                };
+                let ex_sym = to_exchange_symbol(ExchangeId::Binance, symbol, instrument);
+                if let Some(f) =
+                    resolve_worker_bn_symbol_filter(&self.client, base_url, instrument, &ex_sym)
+                        .await
+                {
+                    return (f.step_size, f.min_qty, f.min_notional);
+                }
+                (dec!(0.001), Decimal::ZERO, dec!(5))
+            }
+            ExchangeId::Hyperliquid => {
+                let base_url = sys_cfg
+                    .exchanges
+                    .hyperliquid
+                    .perp_rest_url
+                    .trim_end_matches('/');
+                let is_mainnet = !base_url.to_lowercase().contains("testnet");
+                if let Ok((_, sz_dec)) = resolve_worker_hl_asset_meta(
+                    &self.client,
+                    base_url,
+                    is_mainnet,
+                    instrument,
+                    symbol,
+                )
+                .await
+                {
+                    let step = Decimal::new(1, sz_dec);
+                    // Hyperliquid L1 要求开仓委托最小名义价值 >= $10（留 $10.5 安全垫）
+                    return (step, step, dec!(10.5));
+                }
+                (dec!(0.01), Decimal::ZERO, dec!(10.5))
+            }
+            _ => (dec!(0.0001), Decimal::ZERO, dec!(5)),
+        }
     }
 }
 
@@ -2123,6 +2254,123 @@ impl ExchangeExecutor for LiveRestExecutor {
 }
 
 type WorkerHlAssetCacheKey = (bool, InstrumentType, String);
+
+#[derive(Debug, Clone, Copy)]
+struct WorkerBinanceSymbolFilter {
+    step_size: Decimal,
+    min_qty: Decimal,
+    tick_size: Decimal,
+    min_notional: Decimal,
+}
+
+type WorkerBnFilterKey = (String, InstrumentType, String);
+
+fn worker_bn_filter_cache() -> &'static DashMap<WorkerBnFilterKey, WorkerBinanceSymbolFilter> {
+    static CACHE: std::sync::OnceLock<DashMap<WorkerBnFilterKey, WorkerBinanceSymbolFilter>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(DashMap::new)
+}
+
+/// 按步长向下取整数量，避免超出交易所 `LOT_SIZE` 小数位或可用余额。
+fn quantize_down_to_step(val: Decimal, step: Decimal) -> Decimal {
+    if val <= Decimal::ZERO || step <= Decimal::ZERO {
+        return val.max(Decimal::ZERO);
+    }
+    ((val / step).floor() * step).normalize()
+}
+
+/// 按方向与委托类型将限价对齐至交易所 `PRICE_FILTER.tickSize`（被动挂单绝不穿盘，主动 IOC 保留成交容差）。
+fn quantize_price_to_tick(
+    px: Decimal,
+    tick: Decimal,
+    side: Side,
+    order_type: OrderType,
+) -> Decimal {
+    if px <= Decimal::ZERO || tick <= Decimal::ZERO {
+        return px;
+    }
+    let ratio = px / tick;
+    let rounded_units = match (order_type, side) {
+        (OrderType::PostOnly, Side::Buy) | (OrderType::IocLimit | OrderType::Market, Side::Sell) => {
+            ratio.floor()
+        }
+        (OrderType::PostOnly, Side::Sell) | (OrderType::IocLimit | OrderType::Market, Side::Buy) => {
+            ratio.ceil()
+        }
+    };
+    (rounded_units * tick).normalize()
+}
+
+/// 拉取并内存缓存币安现货或 U 本位永续 `exchangeInfo` 的 `LOT_SIZE`、`PRICE_FILTER` 与 `MIN_NOTIONAL` 规则。
+async fn resolve_worker_bn_symbol_filter(
+    client: &Client,
+    base_url: &str,
+    instrument: InstrumentType,
+    ex_symbol: &str,
+) -> Option<WorkerBinanceSymbolFilter> {
+    let norm_base = base_url.trim_end_matches('/').to_string();
+    let sym_upper = ex_symbol.trim().to_uppercase();
+    let key = (norm_base.clone(), instrument, sym_upper.clone());
+    if let Some(hit) = worker_bn_filter_cache().get(&key) {
+        return Some(*hit.value());
+    }
+    if norm_base.contains("127.0.0.1") || norm_base.contains("localhost") {
+        return None;
+    }
+    let url = match instrument {
+        InstrumentType::Perp => format!("{}/fapi/v1/exchangeInfo", norm_base),
+        InstrumentType::Spot => format!("{}/api/v3/exchangeInfo?symbol={}", norm_base, sym_upper),
+    };
+    let resp: Value = client.get(&url).send().await.ok()?.json().await.ok()?;
+    let symbols = resp["symbols"].as_array()?;
+    for item in symbols {
+        let Some(s_name) = item["symbol"].as_str() else {
+            continue;
+        };
+        let mut step_size = dec!(0.001);
+        let mut min_qty = Decimal::ZERO;
+        let mut tick_size = dec!(0.0001);
+        let mut min_notional = dec!(5);
+        if let Some(filters) = item["filters"].as_array() {
+            for f in filters {
+                match f["filterType"].as_str().unwrap_or_default() {
+                    "LOT_SIZE" => {
+                        let st = parse_worker_json_dec(f.get("stepSize"));
+                        if st > Decimal::ZERO {
+                            step_size = st;
+                        }
+                        min_qty = parse_worker_json_dec(f.get("minQty"));
+                    }
+                    "PRICE_FILTER" => {
+                        let tk = parse_worker_json_dec(f.get("tickSize"));
+                        if tk > Decimal::ZERO {
+                            tick_size = tk;
+                        }
+                    }
+                    "MIN_NOTIONAL" | "NOTIONAL" => {
+                        let mn = parse_worker_json_dec(
+                            f.get("notional").or_else(|| f.get("minNotional")),
+                        );
+                        if mn > Decimal::ZERO {
+                            min_notional = mn;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        worker_bn_filter_cache().insert(
+            (norm_base.clone(), instrument, s_name.trim().to_uppercase()),
+            WorkerBinanceSymbolFilter {
+                step_size,
+                min_qty,
+                tick_size,
+                min_notional,
+            },
+        );
+    }
+    worker_bn_filter_cache().get(&key).map(|v| *v.value())
+}
 
 fn worker_hl_asset_cache() -> &'static DashMap<WorkerHlAssetCacheKey, (u32, u32)> {
     static CACHE: std::sync::OnceLock<DashMap<WorkerHlAssetCacheKey, (u32, u32)>> =

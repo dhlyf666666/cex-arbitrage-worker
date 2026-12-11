@@ -53,7 +53,7 @@ pub fn lease_matches_opportunity(
                     && !rk.starts_with("basis_mr:")
                     && !rk.starts_with("quant_")
             }
-            "spatial_maker_taker" => rk.starts_with("maker_taker:") || rk.starts_with("spatial:"),
+            "spatial_maker_taker" => rk.starts_with("maker_taker:"),
             "perp_spatial_taker" => rk.starts_with("perp_spatial:"),
             "perp_basis_mean_reversion" => rk.starts_with("basis_mr:"),
             "quant_xs_momentum" => rk.starts_with("quant_xs:"),
@@ -524,6 +524,11 @@ impl WorkerExecutionNode {
                 .risk_engine
                 .validate_opportunity(&opp, &self.store, &self.portfolio, now_ms)
                 .is_err()
+            {
+                continue;
+            }
+            if cfg.execution_mode == crate::config::ExecutionMode::Live
+                && !self.live_executor.align_live_opportunity_lots(&mut opp).await
             {
                 continue;
             }
