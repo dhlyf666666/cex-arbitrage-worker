@@ -265,7 +265,7 @@ fn spawn_sharded_bybit_feeds(
     }
 }
 
-/// 按分片连接池启动 AstralX 现货与永续合约行情通道。
+/// 启动 AstralX 现货与永续单连接行情通道（单 API Key 仅维持 1 条现货 + 1 条永续连接，避免多连接同 Key 互踢与 429 限流）。
 fn spawn_sharded_astralx_feeds(
     config: &SystemConfig,
     ctx: &WorkerMarketFeedContext,
@@ -286,20 +286,20 @@ fn spawn_sharded_astralx_feeds(
         perp_candidates,
         InstrumentType::Perp,
     );
-    for shard in partition_ws_symbol_shards(&spot_s) {
+    if !spot_s.is_empty() {
         handles.push(tokio::spawn(astralx::run_astralx_feed(
             config.exchanges.astralx.clone(),
-            shard,
+            spot_s,
             InstrumentType::Spot,
             ctx.store.clone(),
             ctx.vault.clone(),
             gen_shutdown.clone(),
         )));
     }
-    for shard in partition_ws_symbol_shards(&perp_s) {
+    if !perp_s.is_empty() {
         handles.push(tokio::spawn(astralx::run_astralx_feed(
             config.exchanges.astralx.clone(),
-            shard,
+            perp_s,
             InstrumentType::Perp,
             ctx.store.clone(),
             ctx.vault.clone(),

@@ -190,6 +190,13 @@ async fn main() -> Result<()> {
         "Booting Standalone High-Frequency WorkerExecutionNode (26-module self-contained execution engine)"
     );
 
+    if let Ok(n) = node.catalog.sync_live_exchange_specs().await {
+        info!(
+            synced_specs = n,
+            "工作节点启动期预同步各交易所活跃币对目录完成"
+        );
+    }
+
     let rtt_handle = rtt_prober.spawn_background_probe(shutdown_rx.clone());
     let feed_handles = spawn_market_feeds(
         WorkerMarketFeedContext {
@@ -204,14 +211,6 @@ async fn main() -> Result<()> {
     let cat_node = node.clone();
     let mut cat_sd = shutdown_rx.clone();
     let cat_handle = tokio::spawn(async move {
-        tokio::select! {
-            _ = cat_sd.changed() => return,
-            _ = tokio::time::sleep(Duration::from_secs(5)) => {
-                if let Ok(n) = cat_node.catalog.sync_live_exchange_specs().await {
-                    info!(synced_specs = n, "工作节点启动期自动同步各交易所活跃币对精度目录完成");
-                }
-            }
-        }
         let mut hourly = tokio::time::interval(Duration::from_secs(3600));
         hourly.tick().await;
         loop {
