@@ -339,13 +339,18 @@ impl WorkerExecutionNode {
             opps.retain(|o| leases.iter().any(|l| lease_matches_opportunity(l, o)));
         }
 
-        // 在分布式集群租约模式下，对同一路由窗口（1.5s）内无显著价差扩大（<0.5bps）的重复 Tick 信号去重，避免刷爆遥测队列
+        // 在分布式集群租约模式下，按策略时间尺度去重：价差类 1.5s / <0.5bps，资金费率持仓类 120s / <3.0bps，防止静态费率对刷爆队列与统计榜
         if active_leases_opt.is_some() {
             let mut dedup = self.signal_dedup.lock();
             opps.retain(|o| {
+                let (win_ms, jump_bps) = if o.strategy == StrategyKind::FundingRate {
+                    (120_000i64, dec!(3.0))
+                } else {
+                    (1_500i64, dec!(0.5))
+                };
                 if let Some(&(prev_ms, prev_bps)) = dedup.get(&o.route_key) {
-                    if now_ms.saturating_sub(prev_ms) < 1_500
-                        && (o.net_edge_bps - prev_bps) < dec!(0.5)
+                    if now_ms.saturating_sub(prev_ms) < win_ms
+                        && (o.net_edge_bps - prev_bps) < jump_bps
                     {
                         return false;
                     }
