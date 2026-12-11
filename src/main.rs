@@ -1,6 +1,7 @@
 use std::env;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::Result;
 use clap::Parser;
@@ -13,7 +14,7 @@ use cex_arbitrage_worker::agent::{spawn_worker_control_agent, WorkerAgentConfig}
 use cex_arbitrage_worker::config::{ExecutionMode, FeedMode, SystemConfig};
 use cex_arbitrage_worker::http_probe::{build_worker_probe_router, WorkerHttpState};
 use cex_arbitrage_worker::market::rtt_prober::ExchangeRttProber;
-use cex_arbitrage_worker::market::spawn_market_feeds;
+use cex_arbitrage_worker::market::{spawn_market_feeds, WorkerMarketFeedContext};
 use cex_arbitrage_worker::node::WorkerExecutionNode;
 use cex_arbitrage_worker::persistence::ConfigManager;
 use cex_arbitrage_worker::types::{ExchangeId, NodeRole, VenueLatencyProbe};
@@ -164,12 +165,37 @@ async fn main() -> Result<()> {
 
     let rtt_handle = rtt_prober.spawn_background_probe(shutdown_rx.clone());
     let feed_handles = spawn_market_feeds(
-        &cfg_mgr,
-        &node.store,
-        &node.sim_controller,
-        Some(node.credential_vault.clone()),
+        WorkerMarketFeedContext {
+            config_mgr: cfg_mgr.clone(),
+            store: node.store.clone(),
+            sim_controller: node.sim_controller.clone(),
+            vault: Some(node.credential_vault.clone()),
+            catalog: Some(node.catalog.clone()),
+        },
         &shutdown_rx,
     );
+    let cat_node = node.clone();
+    let mut cat_sd = shutdown_rx.clone();
+    let cat_handle = tokio::spawn(async move {
+        tokio::select! {
+            _ = cat_sd.changed() => return,
+            _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                if let Ok(n) = cat_node.catalog.sync_live_exchange_specs().await {
+                    info!(synced_specs = n, "工作节点启动期自动同步各交易所活跃币对精度目录完成");
+                }
+            }
+        }
+        let mut hourly = tokio::time::interval(Duration::from_secs(3600));
+        hourly.tick().await;
+        loop {
+            tokio::select! {
+                _ = cat_sd.changed() => break,
+                _ = hourly.tick() => {
+                    let _ = cat_node.catalog.sync_live_exchange_specs().await;
+                }
+            }
+        }
+    });
     let runtime_handle = node.spawn_runtime_loop(shutdown_rx.clone());
     let agent_handle = spawn_worker_control_agent(
         WorkerAgentConfig {
@@ -212,6 +238,7 @@ async fn main() -> Result<()> {
     let _ = rtt_handle.await;
     let _ = agent_handle.await;
     let _ = runtime_handle.await;
+    let _ = cat_handle.await;
     for h in feed_handles {
         let _ = h.await;
     }

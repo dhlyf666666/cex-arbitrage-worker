@@ -1,5 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -257,6 +258,9 @@ pub struct InstrumentCatalog {
     specs: Arc<RwLock<HashMap<SpecKey, InstrumentSpec>>>,
     wallets: Arc<RwLock<HashMap<WalletKey, (bool, bool)>>>,
     chains: Arc<RwLock<Vec<ChainNetworkRoute>>>,
+    synced_markets: Arc<RwLock<HashSet<(ExchangeId, InstrumentType)>>>,
+    unlisted_overrides: Arc<RwLock<HashSet<SpecKey>>>,
+    catalog_epoch: Arc<AtomicU64>,
     http: Client,
 }
 
@@ -269,17 +273,78 @@ impl Default for InstrumentCatalog {
 impl InstrumentCatalog {
     pub fn new() -> Self {
         let http = Client::builder()
-            .timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(12))
             .build()
             .expect("http client");
         let cat = Self {
             specs: Arc::new(RwLock::new(HashMap::new())),
             wallets: Arc::new(RwLock::new(HashMap::new())),
             chains: Arc::new(RwLock::new(Vec::new())),
+            synced_markets: Arc::new(RwLock::new(HashSet::new())),
+            unlisted_overrides: Arc::new(RwLock::new(HashSet::new())),
+            catalog_epoch: Arc::new(AtomicU64::new(1)),
             http,
         };
         cat.seed_builtin_catalog();
         cat
+    }
+
+    /// 返回目录修订号（同步成功或标记未上架币对时递增，供工作节点行情守护协程触发重订阅）。
+    pub fn epoch(&self) -> u64 {
+        self.catalog_epoch.load(Ordering::Relaxed)
+    }
+
+    /// 判断某交易所在给定市场是否已上架该交易对（未完成首次同步的市场默认放行以兼容离线单测）。
+    pub fn is_pair_listed(
+        &self,
+        exchange: ExchangeId,
+        symbol: &str,
+        instrument: InstrumentType,
+    ) -> bool {
+        let sym = symbol.trim().to_uppercase();
+        if self
+            .unlisted_overrides
+            .read()
+            .contains(&(exchange, sym.clone(), instrument))
+        {
+            return false;
+        }
+        if self.synced_markets.read().contains(&(exchange, instrument)) {
+            return self.specs.read().contains_key(&(exchange, sym, instrument));
+        }
+        true
+    }
+
+    /// 过滤并返回指定交易所真实上架的交易对列表。
+    pub fn filter_listed_symbols(
+        &self,
+        exchange: ExchangeId,
+        symbols: &[String],
+        instrument: InstrumentType,
+    ) -> Vec<String> {
+        symbols
+            .iter()
+            .filter(|s| self.is_pair_listed(exchange, s, instrument))
+            .cloned()
+            .collect()
+    }
+
+    /// 标记运行期识别到的未上架交易对（如 AstralX `500015`）。
+    pub fn mark_pair_unlisted(
+        &self,
+        exchange: ExchangeId,
+        symbol: &str,
+        instrument: InstrumentType,
+    ) {
+        let sym = symbol.trim().to_uppercase();
+        if self
+            .unlisted_overrides
+            .write()
+            .insert((exchange, sym.clone(), instrument))
+        {
+            self.specs.write().remove(&(exchange, sym, instrument));
+            self.catalog_epoch.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     fn seed_builtin_catalog(&self) {
@@ -730,109 +795,400 @@ impl InstrumentCatalog {
             .cloned()
     }
 
-    /// Syncs live tick_size & lot_size metadata from reachable exchange public REST endpoints (Binance Vision & OKX V5).
-    pub async fn sync_live_exchange_specs(&self) -> Result<usize> {
-        let mut updated_count = 0usize;
-
-        // 1. Sync OKX Spot instruments
-        if let Ok(resp) = self
-            .http
-            .get("https://www.okx.com/api/v5/public/instruments?instType=SPOT")
-            .send()
-            .await
+    /// 原子替换单个交易所某个市场（Spot / Perp）的全量交易对规格，保留已有单币种充提覆盖开关。
+    fn replace_market_specs(
+        &self,
+        exchange: ExchangeId,
+        instrument: InstrumentType,
+        mut new_specs: Vec<InstrumentSpec>,
+    ) -> usize {
+        if new_specs.is_empty() {
+            return 0;
+        }
+        let count = new_specs.len();
         {
-            if let Ok(val) = resp.json::<Value>().await {
-                if let Some(arr) = val["data"].as_array() {
-                    let mut guard = self.specs.write();
-                    for item in arr {
-                        let base = item["baseCcy"].as_str().unwrap_or("");
-                        let quote = item["quoteCcy"].as_str().unwrap_or("");
-                        let sym = format!("{}/{}", base, quote);
-                        if let Some(slot) =
-                            guard.get_mut(&(ExchangeId::Okx, sym, InstrumentType::Spot))
-                        {
-                            if let Some(tk) = item["tickSz"]
-                                .as_str()
-                                .and_then(|s| Decimal::from_str(s).ok())
-                            {
-                                if tk > Decimal::ZERO {
-                                    slot.price_tick = tk;
-                                }
-                            }
-                            if let Some(lot) = item["lotSz"]
-                                .as_str()
-                                .and_then(|s| Decimal::from_str(s).ok())
-                            {
-                                if lot > Decimal::ZERO {
-                                    slot.qty_step = lot;
-                                }
-                            }
-                            if let Some(min_sz) = item["minSz"]
-                                .as_str()
-                                .and_then(|s| Decimal::from_str(s).ok())
-                            {
-                                if min_sz > Decimal::ZERO {
-                                    slot.min_qty = min_sz;
-                                }
-                            }
-                            updated_count += 1;
-                        }
-                    }
-                }
+            let mut w_guard = self.wallets.write();
+            for sp in &mut new_specs {
+                let bf = *w_guard
+                    .entry((exchange, sp.base_asset.clone()))
+                    .or_insert((true, true));
+                let qf = *w_guard
+                    .entry((exchange, sp.quote_asset.clone()))
+                    .or_insert((true, true));
+                sp.deposit_enabled = bf.0;
+                sp.withdraw_enabled = bf.1;
+                sp.quote_deposit_enabled = qf.0;
+                sp.quote_withdraw_enabled = qf.1;
             }
         }
-
-        // 2. Sync Binance Vision Spot exchangeInfo for tracked pairs
-        if let Ok(resp) = self
-            .http
-            .get("https://data-api.binance.vision/api/v3/exchangeInfo?symbols=%5B%22BTCUSDT%22,%22ETHUSDT%22,%22SOLUSDT%22,%22XRPUSDT%22,%22ARBUSDT%22,%22DOGEUSDT%22%5D")
-            .send()
-            .await
         {
-            if let Ok(val) = resp.json::<Value>().await {
-                if let Some(arr) = val["symbols"].as_array() {
-                    let mut guard = self.specs.write();
-                    for item in arr {
-                        let base = item["baseAsset"].as_str().unwrap_or("");
-                        let quote = item["quoteAsset"].as_str().unwrap_or("");
-                        let sym = format!("{}/{}", base, quote);
-                        if let Some(slot) =
-                            guard.get_mut(&(ExchangeId::Binance, sym, InstrumentType::Spot))
-                        {
-                            if let Some(filters) = item["filters"].as_array() {
-                                for f in filters {
-                                    match f["filterType"].as_str() {
-                                        Some("PRICE_FILTER") => {
-                                            if let Some(tk) = f["tickSize"]
-                                                .as_str()
-                                                .and_then(|s| Decimal::from_str(s).ok())
-                                            {
-                                                if tk > Decimal::ZERO {
-                                                    slot.price_tick = tk.normalize();
-                                                }
-                                            }
-                                        }
-                                        Some("LOT_SIZE") => {
-                                            if let Some(st) = f["stepSize"]
-                                                .as_str()
-                                                .and_then(|s| Decimal::from_str(s).ok())
-                                            {
-                                                if st > Decimal::ZERO {
-                                                    slot.qty_step = st.normalize();
-                                                }
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                            updated_count += 1;
-                        }
-                    }
-                }
+            let mut s_guard = self.specs.write();
+            s_guard.retain(|(ex, _, inst), _| !(*ex == exchange && *inst == instrument));
+            for sp in new_specs {
+                s_guard.insert((exchange, sp.symbol.clone(), instrument), sp);
             }
         }
-
-        Ok(updated_count)
+        self.synced_markets.write().insert((exchange, instrument));
+        self.catalog_epoch.fetch_add(1, Ordering::Relaxed);
+        count
     }
+
+    /// 同步各交易所全量活跃现货与永续交易对规格（Binance / OKX / Bybit / Hotcoin），支持新增币对精准下单与未上架过滤。
+    pub async fn sync_live_exchange_specs(&self) -> Result<usize> {
+        let mut total = 0usize;
+        total += self.sync_okx_market(InstrumentType::Spot).await;
+        total += self.sync_okx_market(InstrumentType::Perp).await;
+        total += self.sync_bybit_market(InstrumentType::Spot).await;
+        total += self.sync_bybit_market(InstrumentType::Perp).await;
+        total += self.sync_binance_spot().await;
+        total += self.sync_binance_perp().await;
+        total += self.sync_hotcoin_spot().await;
+        Ok(total)
+    }
+
+    async fn sync_okx_market(&self, instrument: InstrumentType) -> usize {
+        let inst_type = match instrument {
+            InstrumentType::Spot => "SPOT",
+            InstrumentType::Perp => "SWAP",
+        };
+        let url = format!(
+            "https://www.okx.com/api/v5/public/instruments?instType={}",
+            inst_type
+        );
+        let Ok(resp) = self.http.get(&url).send().await else {
+            return 0;
+        };
+        let Ok(val) = resp.json::<Value>().await else {
+            return 0;
+        };
+        let Some(arr) = val["data"].as_array() else {
+            return 0;
+        };
+        let mut list = Vec::with_capacity(arr.len());
+        for item in arr {
+            if item["state"].as_str() != Some("live") {
+                continue;
+            }
+            let (base, quote, mult) = match instrument {
+                InstrumentType::Spot => (
+                    item["baseCcy"].as_str().unwrap_or("").to_uppercase(),
+                    item["quoteCcy"].as_str().unwrap_or("").to_uppercase(),
+                    dec!(1),
+                ),
+                InstrumentType::Perp => {
+                    if item["ctType"].as_str() != Some("linear") {
+                        continue;
+                    }
+                    let parts: Vec<&str> =
+                        item["instId"].as_str().unwrap_or("").split('-').collect();
+                    if parts.len() < 3 {
+                        continue;
+                    }
+                    let m = item["ctVal"]
+                        .as_str()
+                        .and_then(|s| Decimal::from_str(s).ok())
+                        .filter(|d| *d > Decimal::ZERO)
+                        .unwrap_or(dec!(1));
+                    (parts[0].to_uppercase(), parts[1].to_uppercase(), m)
+                }
+            };
+            if base.is_empty() || quote.is_empty() {
+                continue;
+            }
+            let tick = item["tickSz"]
+                .as_str()
+                .and_then(|s| Decimal::from_str(s).ok())
+                .filter(|d| *d > Decimal::ZERO)
+                .unwrap_or(dec!(0.0001));
+            let step = item["lotSz"]
+                .as_str()
+                .and_then(|s| Decimal::from_str(s).ok())
+                .filter(|d| *d > Decimal::ZERO)
+                .unwrap_or(dec!(1));
+            let min_q = item["minSz"]
+                .as_str()
+                .and_then(|s| Decimal::from_str(s).ok())
+                .filter(|d| *d > Decimal::ZERO)
+                .unwrap_or(step);
+            list.push(InstrumentSpec {
+                exchange: ExchangeId::Okx,
+                symbol: format!("{}/{}", base, quote),
+                instrument,
+                base_asset: base,
+                quote_asset: quote,
+                price_tick: tick,
+                qty_step: step,
+                min_qty: min_q,
+                min_notional_usd: dec!(5),
+                contract_multiplier: mult,
+                funding_interval_hours: 8,
+                deposit_enabled: true,
+                withdraw_enabled: true,
+                quote_deposit_enabled: true,
+                quote_withdraw_enabled: true,
+            });
+        }
+        self.replace_market_specs(ExchangeId::Okx, instrument, list)
+    }
+
+    async fn sync_bybit_market(&self, instrument: InstrumentType) -> usize {
+        let cat = match instrument {
+            InstrumentType::Spot => "spot",
+            InstrumentType::Perp => "linear",
+        };
+        let url = format!(
+            "https://api.bybit.com/v5/market/instruments-info?category={}&limit=1000",
+            cat
+        );
+        let Ok(resp) = self.http.get(&url).send().await else {
+            return 0;
+        };
+        let Ok(val) = resp.json::<Value>().await else {
+            return 0;
+        };
+        let Some(arr) = val["result"]["list"].as_array() else {
+            return 0;
+        };
+        let mut list = Vec::with_capacity(arr.len());
+        for item in arr {
+            if item["status"].as_str() != Some("Trading") {
+                continue;
+            }
+            if instrument == InstrumentType::Perp
+                && item["contractType"].as_str() != Some("LinearPerpetual")
+            {
+                continue;
+            }
+            let base = item["baseCoin"].as_str().unwrap_or("").to_uppercase();
+            let quote = item["quoteCoin"].as_str().unwrap_or("").to_uppercase();
+            if base.is_empty() || quote.is_empty() {
+                continue;
+            }
+            let tick = item["priceFilter"]["tickSize"]
+                .as_str()
+                .and_then(|s| Decimal::from_str(s).ok())
+                .filter(|d| *d > Decimal::ZERO)
+                .unwrap_or(dec!(0.0001));
+            let lot = &item["lotSizeFilter"];
+            let step = lot["qtyStep"]
+                .as_str()
+                .or_else(|| lot["basePrecision"].as_str())
+                .and_then(|s| Decimal::from_str(s).ok())
+                .filter(|d| *d > Decimal::ZERO)
+                .unwrap_or(dec!(0.001));
+            let min_q = lot["minOrderQty"]
+                .as_str()
+                .and_then(|s| Decimal::from_str(s).ok())
+                .filter(|d| *d > Decimal::ZERO)
+                .unwrap_or(step);
+            let f_hours = ((item["fundingInterval"].as_u64().unwrap_or(480) / 60).max(1)) as u32;
+            list.push(InstrumentSpec {
+                exchange: ExchangeId::Bybit,
+                symbol: format!("{}/{}", base, quote),
+                instrument,
+                base_asset: base,
+                quote_asset: quote,
+                price_tick: tick,
+                qty_step: step,
+                min_qty: min_q,
+                min_notional_usd: dec!(5),
+                contract_multiplier: dec!(1),
+                funding_interval_hours: f_hours,
+                deposit_enabled: true,
+                withdraw_enabled: true,
+                quote_deposit_enabled: true,
+                quote_withdraw_enabled: true,
+            });
+        }
+        self.replace_market_specs(ExchangeId::Bybit, instrument, list)
+    }
+
+    async fn sync_binance_spot(&self) -> usize {
+        let urls = [
+            "https://api.binance.com/api/v3/exchangeInfo?permissions=SPOT&symbolStatus=TRADING&showPermissionSets=false",
+            "https://data-api.binance.vision/api/v3/exchangeInfo?permissions=SPOT&symbolStatus=TRADING&showPermissionSets=false",
+        ];
+        for u in urls {
+            let Ok(resp) = self.http.get(u).send().await else {
+                continue;
+            };
+            let Ok(val) = resp.json::<Value>().await else {
+                continue;
+            };
+            let Some(arr) = val["symbols"].as_array() else {
+                continue;
+            };
+            let list = parse_worker_binance_symbols(arr, InstrumentType::Spot);
+            if !list.is_empty() {
+                return self.replace_market_specs(ExchangeId::Binance, InstrumentType::Spot, list);
+            }
+        }
+        0
+    }
+
+    async fn sync_binance_perp(&self) -> usize {
+        let Ok(resp) = self
+            .http
+            .get("https://fapi.binance.com/fapi/v1/exchangeInfo")
+            .send()
+            .await
+        else {
+            return 0;
+        };
+        let Ok(val) = resp.json::<Value>().await else {
+            return 0;
+        };
+        let Some(arr) = val["symbols"].as_array() else {
+            return 0;
+        };
+        let list = parse_worker_binance_symbols(arr, InstrumentType::Perp);
+        self.replace_market_specs(ExchangeId::Binance, InstrumentType::Perp, list)
+    }
+
+    async fn sync_hotcoin_spot(&self) -> usize {
+        let Ok(resp) = self
+            .http
+            .get("https://api.hotcoinfin.com/v1/common/symbols")
+            .send()
+            .await
+        else {
+            return 0;
+        };
+        let Ok(val) = resp.json::<Value>().await else {
+            return 0;
+        };
+        let Some(arr) = val["data"].as_array() else {
+            return 0;
+        };
+        let mut list = Vec::with_capacity(arr.len());
+        for item in arr {
+            let state = item["state"].as_str().unwrap_or("enable");
+            if !state.eq_ignore_ascii_case("enable") && !state.eq_ignore_ascii_case("online") {
+                continue;
+            }
+            let b = item["baseCurrency"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_uppercase();
+            let q = item["quoteCurrency"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_uppercase();
+            if b.is_empty() || q.is_empty() {
+                continue;
+            }
+            let tick = Decimal::new(
+                1,
+                (item["pricePrecision"].as_u64().unwrap_or(4) as u32).min(10),
+            )
+            .normalize();
+            let step = Decimal::new(
+                1,
+                (item["amountPrecision"].as_u64().unwrap_or(4) as u32).min(10),
+            )
+            .normalize();
+            list.push(InstrumentSpec {
+                exchange: ExchangeId::Hotcoin,
+                symbol: format!("{}/{}", b, q),
+                instrument: InstrumentType::Spot,
+                base_asset: b,
+                quote_asset: q,
+                price_tick: tick,
+                qty_step: step,
+                min_qty: step,
+                min_notional_usd: dec!(5),
+                contract_multiplier: dec!(1),
+                funding_interval_hours: 8,
+                deposit_enabled: true,
+                withdraw_enabled: true,
+                quote_deposit_enabled: true,
+                quote_withdraw_enabled: true,
+            });
+        }
+        self.replace_market_specs(ExchangeId::Hotcoin, InstrumentType::Spot, list)
+    }
+}
+
+/// 解析 Binance 现货或永续 `symbols` 数组为 `InstrumentSpec` 列表。
+fn parse_worker_binance_symbols(arr: &[Value], instrument: InstrumentType) -> Vec<InstrumentSpec> {
+    let mut list = Vec::with_capacity(arr.len());
+    for item in arr {
+        if item["status"].as_str() != Some("TRADING") {
+            continue;
+        }
+        if instrument == InstrumentType::Perp && item["contractType"].as_str() != Some("PERPETUAL")
+        {
+            continue;
+        }
+        let b = item["baseAsset"].as_str().unwrap_or("").to_uppercase();
+        let q = item["quoteAsset"].as_str().unwrap_or("").to_uppercase();
+        if b.is_empty() || q.is_empty() {
+            continue;
+        }
+        let mut tick = dec!(0.0001);
+        let mut step = dec!(0.001);
+        let mut min_q = dec!(0.001);
+        let mut min_not = dec!(5);
+        if let Some(filters) = item["filters"].as_array() {
+            for f in filters {
+                match f["filterType"].as_str() {
+                    Some("PRICE_FILTER") => {
+                        if let Some(d) = f["tickSize"]
+                            .as_str()
+                            .and_then(|s| Decimal::from_str(s).ok())
+                            .filter(|d| *d > Decimal::ZERO)
+                        {
+                            tick = d.normalize();
+                        }
+                    }
+                    Some("LOT_SIZE") => {
+                        if let Some(d) = f["stepSize"]
+                            .as_str()
+                            .and_then(|s| Decimal::from_str(s).ok())
+                            .filter(|d| *d > Decimal::ZERO)
+                        {
+                            step = d.normalize();
+                        }
+                        if let Some(d) = f["minQty"]
+                            .as_str()
+                            .and_then(|s| Decimal::from_str(s).ok())
+                            .filter(|d| *d > Decimal::ZERO)
+                        {
+                            min_q = d.normalize();
+                        }
+                    }
+                    Some("NOTIONAL" | "MIN_NOTIONAL") => {
+                        let raw = f["minNotional"].as_str().or_else(|| f["notional"].as_str());
+                        if let Some(d) = raw
+                            .and_then(|s| Decimal::from_str(s).ok())
+                            .filter(|d| *d > Decimal::ZERO)
+                        {
+                            min_not = d.normalize();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        list.push(InstrumentSpec {
+            exchange: ExchangeId::Binance,
+            symbol: format!("{}/{}", b, q),
+            instrument,
+            base_asset: b,
+            quote_asset: q,
+            price_tick: tick,
+            qty_step: step,
+            min_qty: min_q,
+            min_notional_usd: min_not,
+            contract_multiplier: dec!(1),
+            funding_interval_hours: 8,
+            deposit_enabled: true,
+            withdraw_enabled: true,
+            quote_deposit_enabled: true,
+            quote_withdraw_enabled: true,
+        });
+    }
+    list
 }

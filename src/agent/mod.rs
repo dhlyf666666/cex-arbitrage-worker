@@ -417,11 +417,23 @@ fn sync_worker_credentials(
         }
     };
 
-    clear_if_absent(ExchangeId::Binance, rt.binance_key.is_some(), "BINANCE_API_KEY");
+    clear_if_absent(
+        ExchangeId::Binance,
+        rt.binance_key.is_some(),
+        "BINANCE_API_KEY",
+    );
     clear_if_absent(ExchangeId::Okx, rt.okx_key.is_some(), "OKX_API_KEY");
     clear_if_absent(ExchangeId::Bybit, rt.bybit_key.is_some(), "BYBIT_API_KEY");
-    clear_if_absent(ExchangeId::Astralx, rt.astralx_key.is_some(), "ASTRALX_API_KEY");
-    clear_if_absent(ExchangeId::Hotcoin, rt.hotcoin_key.is_some(), "HOTCOIN_API_KEY");
+    clear_if_absent(
+        ExchangeId::Astralx,
+        rt.astralx_key.is_some(),
+        "ASTRALX_API_KEY",
+    );
+    clear_if_absent(
+        ExchangeId::Hotcoin,
+        rt.hotcoin_key.is_some(),
+        "HOTCOIN_API_KEY",
+    );
 
     vault.update(UpdateCredentialsPayload {
         binance_key: rt.binance_key.clone(),
