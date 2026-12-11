@@ -38,8 +38,14 @@ pub struct WorkerCli {
     #[arg(long, default_value = "http://127.0.0.1:8080")]
     pub control_url: String,
 
+    #[arg(long, default_value = "127.0.0.1")]
+    pub listen_host: String,
+
     #[arg(long, default_value_t = 9091)]
     pub listen_port: u16,
+
+    #[arg(long, default_value_t = false)]
+    pub allow_insecure_http: bool,
 
     #[arg(long, default_value_t = 4)]
     pub shards: usize,
@@ -72,10 +78,31 @@ pub struct WorkerCli {
     pub config: Option<PathBuf>,
 }
 
+/// 校验跨主机控制面通信地址：非本机回环地址必须使用加密 `https://` 传输，防止实盘密钥在网络层明文暴露。
+fn validate_control_plane_transport(control_url: &str, allow_insecure: bool) -> Result<()> {
+    let allow_env = env::var("ARB_ALLOW_INSECURE_CLUSTER_HTTP")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if allow_insecure || allow_env {
+        return Ok(());
+    }
+    let parsed = url::Url::parse(control_url.trim())?;
+    let host = parsed.host_str().unwrap_or_default().to_lowercase();
+    let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]");
+    if !is_loopback && parsed.scheme() != "https" {
+        anyhow::bail!(
+            "Security Policy: non-loopback control_url '{}' must use https:// (pass --allow-insecure-http only inside isolated private VPCs)",
+            control_url
+        );
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let _ = dotenvy::dotenv();
     let args = WorkerCli::parse();
+    validate_control_plane_transport(&args.control_url, args.allow_insecure_http)?;
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -121,7 +148,7 @@ async fn main() -> Result<()> {
     };
 
     let hostname = env::var("HOSTNAME").unwrap_or_else(|_| args.node_id.clone());
-    let listen_addr = format!("127.0.0.1:{}", args.listen_port);
+    let listen_addr = format!("{}:{}", args.listen_host, args.listen_port);
     let tags: Vec<String> = args
         .tags
         .split(',')
@@ -221,7 +248,7 @@ async fn main() -> Result<()> {
         node,
     });
 
-    let bind_addr: SocketAddr = format!("0.0.0.0:{}", args.listen_port).parse()?;
+    let bind_addr: SocketAddr = format!("{}:{}", args.listen_host, args.listen_port).parse()?;
     let listener = TcpListener::bind(bind_addr).await?;
     info!(
         node_id = %args.node_id,

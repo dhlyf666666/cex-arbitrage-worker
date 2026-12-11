@@ -16,11 +16,69 @@ use crate::market::rtt_prober::ExchangeRttProber;
 use crate::market::simulator::InjectedScenario;
 use crate::node::WorkerExecutionNode;
 use crate::types::{
-    ExchangeId, WorkerCommandSyncResponse, WorkerHeartbeatRequest, WorkerRegisterRequest,
-    WorkerTelemetryAckResponse, WorkerTelemetryPushRequest,
+    ExchangeId, FundingRateTick, OrderBookSnapshot, WorkerCommandSyncResponse,
+    WorkerHeartbeatRequest, WorkerRegisterRequest, WorkerTelemetryAckResponse,
+    WorkerTelemetryPushRequest,
 };
 
 pub const CLUSTER_TOKEN_HEADER: &str = "x-cluster-node-token";
+pub const CLUSTER_TIMESTAMP_HEADER: &str = "x-cluster-timestamp";
+pub const CLUSTER_SIGNATURE_HEADER: &str = "x-cluster-signature";
+const ASTRALX_BOOK_MIRROR_DEPTH: usize = 5;
+
+/// 为发往控制面的内部 RPC 请求附加常量时间节点令牌与 `±30s` 时间窗防重放 `HMAC-SHA-256` 签名头。
+fn attach_cluster_hmac_headers(
+    req: reqwest::RequestBuilder,
+    secret: &str,
+    method: &str,
+    path: &str,
+) -> reqwest::RequestBuilder {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let ts_ms = Utc::now().timestamp_millis();
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes())
+        .expect("HMAC accepts arbitrary secret length");
+    mac.update(format!("{}:{}:{}", ts_ms, method.to_uppercase(), path).as_bytes());
+    let sig = hex::encode(mac.finalize().into_bytes());
+    req.header(CLUSTER_TOKEN_HEADER, secret)
+        .header(CLUSTER_TIMESTAMP_HEADER, ts_ms.to_string())
+        .header(CLUSTER_SIGNATURE_HEADER, sig)
+}
+
+/// 工作节点遥测推送载荷：在标准机会与成交流水之外，携带工作节点独占连接的精简盘口与资金费率镜像。
+#[derive(Debug, serde::Serialize)]
+struct WorkerTelemetryOutbound {
+    #[serde(flatten)]
+    base: WorkerTelemetryPushRequest,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    venue_books: Vec<OrderBookSnapshot>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    venue_funding: Vec<FundingRateTick>,
+}
+
+/// 抽取工作节点当前缓存的 AstralX 实时前 5 档盘口与资金费率，供控制面在不重复占用 API Key 的前提下同步展示。
+fn collect_mirrored_astralx_feeds(
+    node: &WorkerExecutionNode,
+) -> (Vec<OrderBookSnapshot>, Vec<FundingRateTick>) {
+    let books: Vec<OrderBookSnapshot> = node
+        .store
+        .all_books()
+        .into_iter()
+        .filter(|b| b.exchange == ExchangeId::Astralx)
+        .map(|mut b| {
+            b.bids.truncate(ASTRALX_BOOK_MIRROR_DEPTH);
+            b.asks.truncate(ASTRALX_BOOK_MIRROR_DEPTH);
+            b
+        })
+        .collect();
+    let funding: Vec<FundingRateTick> = node
+        .store
+        .all_funding()
+        .into_iter()
+        .filter(|f| f.exchange == ExchangeId::Astralx)
+        .collect();
+    (books, funding)
+}
 
 #[derive(Debug, Clone)]
 pub struct WorkerAgentConfig {
@@ -57,12 +115,14 @@ pub fn spawn_worker_control_agent(
         let tel_url = format!("{}/api/v1/cluster/internal/telemetry", base);
 
         let mut registered = false;
+        let mut tick_seq = 0u64;
         let mut ticker = tokio::time::interval(Duration::from_millis(1_500));
 
         loop {
             tokio::select! {
                 _ = shutdown.changed() => break,
                 _ = ticker.tick() => {
+                    tick_seq = tick_seq.wrapping_add(1);
                     let now_ms = Utc::now().timestamp_millis();
                     let live_latencies = rtt_prober.snapshot();
 
@@ -78,9 +138,12 @@ pub fn spawn_worker_control_agent(
                             tags: cfg.tags.clone(),
                             binary_version: env!("CARGO_PKG_VERSION").to_string(),
                         };
-                        match client
-                            .post(&reg_url)
-                            .header(CLUSTER_TOKEN_HEADER, &cfg.cluster_secret)
+                        match attach_cluster_hmac_headers(
+                            client.post(&reg_url),
+                            &cfg.cluster_secret,
+                            "POST",
+                            "/api/v1/cluster/internal/register",
+                        )
                             .json(&reg_payload)
                             .send()
                             .await
@@ -106,30 +169,52 @@ pub fn spawn_worker_control_agent(
                             }
                         }
                     } else {
-                        // 1. Flush buffered Outbox fills & opportunities if present
-                        if !node.outbox.is_empty() {
-                            let (batch_opps, batch_execs) = node.outbox.pending_batch();
-                            let tel_req = WorkerTelemetryPushRequest {
-                                node_id: cfg.node_id.clone(),
-                                node_lease_epoch: node.fencer.current_epoch(),
-                                opportunities: batch_opps,
-                                executions: batch_execs,
-                                realized_pnl_usd: node.cumulative_pnl_usd(),
-                                current_exposure_usd: node.portfolio.total_perp_exposure_usd(&node.store).round_dp(2),
-                                processed_ticks_total: node.processed_ticks_total(),
-                                active_ws_streams: node.active_ws_streams_count(),
+                        // 1. Flush buffered Outbox fills/opportunities or periodic AstralX top-5 orderbook mirror
+                        let has_outbox = !node.outbox.is_empty();
+                        let (venue_books, venue_funding) = if tick_seq.is_multiple_of(2) {
+                            collect_mirrored_astralx_feeds(&node)
+                        } else {
+                            (Vec::new(), Vec::new())
+                        };
+                        if has_outbox || !venue_books.is_empty() || !venue_funding.is_empty() {
+                            let (batch_opps, batch_execs) = if has_outbox {
+                                node.outbox.pending_batch()
+                            } else {
+                                (Vec::new(), Vec::new())
+                            };
+                            let tel_req = WorkerTelemetryOutbound {
+                                base: WorkerTelemetryPushRequest {
+                                    node_id: cfg.node_id.clone(),
+                                    node_lease_epoch: node.fencer.current_epoch(),
+                                    opportunities: batch_opps,
+                                    executions: batch_execs,
+                                    realized_pnl_usd: node.cumulative_pnl_usd(),
+                                    current_exposure_usd: node
+                                        .portfolio
+                                        .total_perp_exposure_usd(&node.store)
+                                        .round_dp(2),
+                                    processed_ticks_total: node.processed_ticks_total(),
+                                    active_ws_streams: node.active_ws_streams_count(),
+                                },
+                                venue_books,
+                                venue_funding,
                             };
 
-                            if let Ok(resp) = client
-                                .post(&tel_url)
-                                .header(CLUSTER_TOKEN_HEADER, &cfg.cluster_secret)
+                            if let Ok(resp) = attach_cluster_hmac_headers(
+                                client.post(&tel_url),
+                                &cfg.cluster_secret,
+                                "POST",
+                                "/api/v1/cluster/internal/telemetry",
+                            )
                                 .json(&tel_req)
                                 .send()
                                 .await
                             {
                                 if let Ok(ack) = resp.json::<WorkerTelemetryAckResponse>().await {
                                     if ack.ok {
-                                        node.outbox.clear_flushed();
+                                        if has_outbox {
+                                            node.outbox.clear_flushed();
+                                        }
                                     } else if ack.stale_lease_fenced {
                                         warn!(
                                             node_id = %cfg.node_id,
@@ -166,9 +251,12 @@ pub fn spawn_worker_control_agent(
                             shard_runtime: Some(node.cluster.snapshot()),
                         };
 
-                        match client
-                            .post(&hb_url)
-                            .header(CLUSTER_TOKEN_HEADER, &cfg.cluster_secret)
+                        match attach_cluster_hmac_headers(
+                            client.post(&hb_url),
+                            &cfg.cluster_secret,
+                            "POST",
+                            "/api/v1/cluster/internal/heartbeat",
+                        )
                             .json(&hb_req)
                             .send()
                             .await
