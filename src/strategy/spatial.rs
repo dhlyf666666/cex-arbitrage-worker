@@ -35,6 +35,8 @@ const MIN_ZSCORE_SAMPLES: usize = 12;
 const MIN_BASIS_ZSCORE: Decimal = dec!(2.2);
 /// Z-Score 分母标准差下限（bps），避免极低波动期微小抖动误触发。
 const MIN_STD_DEV_FLOOR_BPS: Decimal = dec!(1.2);
+/// 跨越 `USDC` 与 `USDT` 不同稳定币结算所建仓时的汇率摩擦缓冲（bps）。
+const CROSS_STABLE_FX_CUSHION_BPS: Decimal = dec!(0.5);
 
 type SpreadPairKey = (ExchangeId, ExchangeId, String);
 
@@ -109,7 +111,7 @@ fn anchor_tier_rank(ex: ExchangeId) -> u8 {
         ExchangeId::Binance => 0,
         ExchangeId::Okx => 1,
         ExchangeId::Bybit => 2,
-        ExchangeId::Astralx | ExchangeId::Hotcoin => 3,
+        ExchangeId::Astralx | ExchangeId::Hotcoin | ExchangeId::Hyperliquid => 3,
     }
 }
 
@@ -139,6 +141,22 @@ impl<'a> SpatialScanContext<'a> {
         self.store
             .detect_adverse_toxic_jump(ex, symbol, side, self.now_ms)
             .is_some()
+    }
+
+    /// 返回指定交易所盘口价格折算为统一 `USDT` 计价的实时汇率乘数。
+    fn quote_fx(&self, ex: ExchangeId, symbol: &str) -> Decimal {
+        self.store
+            .venue_quote_to_usdt_rate_at(ex, symbol, self.now_ms)
+    }
+
+    /// 判断双腿交易是否跨越 `USDC` 与 `USDT` 结算所，返回汇率摩擦缓冲（bps）。
+    fn cross_stable_fx_cushion_bps(ex_a: ExchangeId, ex_b: ExchangeId, symbol: &str) -> Decimal {
+        let involves_hl = (ex_a == ExchangeId::Hyperliquid) != (ex_b == ExchangeId::Hyperliquid);
+        if involves_hl && symbol.ends_with("/USDT") {
+            CROSS_STABLE_FX_CUSHION_BPS
+        } else {
+            Decimal::ZERO
+        }
     }
 }
 
@@ -282,31 +300,37 @@ impl SpatialArbitrageStrategy {
         let min_cov = ctx.cfg.min_depth_coverage_ratio.max(dec!(1.0));
         let buy_book = ctx.fresh_book(buy_ex, symbol, InstrumentType::Spot)?;
         let sell_book = ctx.fresh_book(sell_ex, symbol, InstrumentType::Spot)?;
+        let buy_fx = ctx.quote_fx(buy_ex, symbol);
+        let sell_fx = ctx.quote_fx(sell_ex, symbol);
         if buy_book.best_bid().is_none()
-            || sell_book.best_bid()?.price <= buy_book.best_ask()?.price
+            || sell_book.best_bid()?.price * sell_fx <= buy_book.best_ask()?.price * buy_fx
         {
             return None;
         }
-        if buy_book.total_ask_quote_depth() < target_quote * min_cov {
+        let target_buy_native = (target_quote / buy_fx).round_dp(4);
+        if buy_book.total_ask_quote_depth() < target_buy_native * min_cov {
             return None;
         }
 
-        let buy_fill = buy_book.vwap_buy_by_quote(target_quote)?;
+        let buy_fill = buy_book.vwap_buy_by_quote(target_buy_native)?;
         let base_qty = buy_fill.base_qty.round_dp(6);
         if base_qty <= Decimal::ZERO || sell_book.total_bid_base_depth() < base_qty * min_cov {
             return None;
         }
         let sell_fill = sell_book.vwap_sell_base(base_qty)?;
-        let actual_buy_quote = base_qty * buy_fill.avg_price;
+        let actual_buy_quote = base_qty * buy_fill.avg_price * buy_fx;
         if actual_buy_quote <= Decimal::ZERO {
             return None;
         }
+        let sell_quote_usdt = sell_fill.quote_qty * sell_fx;
 
         let buy_fee = actual_buy_quote * ctx.exchanges.taker_fee_rate(buy_ex, InstrumentType::Spot);
         let sell_fee =
-            sell_fill.quote_qty * ctx.exchanges.taker_fee_rate(sell_ex, InstrumentType::Spot);
-        let slip_usd = actual_buy_quote * (ctx.cfg.slippage_buffer_bps / dec!(10000));
-        let gross_usd = sell_fill.quote_qty - actual_buy_quote;
+            sell_quote_usdt * ctx.exchanges.taker_fee_rate(sell_ex, InstrumentType::Spot);
+        let fx_cushion_bps = SpatialScanContext::cross_stable_fx_cushion_bps(buy_ex, sell_ex, symbol);
+        let slip_usd =
+            actual_buy_quote * ((ctx.cfg.slippage_buffer_bps + fx_cushion_bps) / dec!(10000));
+        let gross_usd = sell_quote_usdt - actual_buy_quote;
         let net_usd = gross_usd - buy_fee - sell_fee - slip_usd;
         let gross_bps = (gross_usd / actual_buy_quote) * dec!(10000);
         let fees_bps = ((buy_fee + sell_fee + slip_usd) / actual_buy_quote) * dec!(10000);
@@ -399,29 +423,35 @@ impl SpatialArbitrageStrategy {
         let min_cov = ctx.cfg.min_depth_coverage_ratio.max(dec!(1.0));
         let buy_book = ctx.fresh_book(buy_ex, symbol, InstrumentType::Perp)?;
         let sell_book = ctx.fresh_book(sell_ex, symbol, InstrumentType::Perp)?;
-        if sell_book.best_bid()?.price <= buy_book.best_ask()?.price {
+        let buy_fx = ctx.quote_fx(buy_ex, symbol);
+        let sell_fx = ctx.quote_fx(sell_ex, symbol);
+        if sell_book.best_bid()?.price * sell_fx <= buy_book.best_ask()?.price * buy_fx {
             return None;
         }
-        if buy_book.total_ask_quote_depth() < target_quote * min_cov {
+        let target_buy_native = (target_quote / buy_fx).round_dp(4);
+        if buy_book.total_ask_quote_depth() < target_buy_native * min_cov {
             return None;
         }
 
-        let buy_fill = buy_book.vwap_buy_by_quote(target_quote)?;
+        let buy_fill = buy_book.vwap_buy_by_quote(target_buy_native)?;
         let base_qty = buy_fill.base_qty.round_dp(6);
         if base_qty <= Decimal::ZERO || sell_book.total_bid_base_depth() < base_qty * min_cov {
             return None;
         }
         let sell_fill = sell_book.vwap_sell_base(base_qty)?;
-        let actual_quote = base_qty * buy_fill.avg_price;
+        let actual_quote = base_qty * buy_fill.avg_price * buy_fx;
         if actual_quote <= Decimal::ZERO {
             return None;
         }
+        let sell_quote_usdt = sell_fill.quote_qty * sell_fx;
 
         let buy_fee = actual_quote * ctx.exchanges.taker_fee_rate(buy_ex, InstrumentType::Perp);
         let sell_fee =
-            sell_fill.quote_qty * ctx.exchanges.taker_fee_rate(sell_ex, InstrumentType::Perp);
-        let slip_usd = actual_quote * (ctx.cfg.slippage_buffer_bps / dec!(10000));
-        let gross_usd = sell_fill.quote_qty - actual_quote;
+            sell_quote_usdt * ctx.exchanges.taker_fee_rate(sell_ex, InstrumentType::Perp);
+        let fx_cushion_bps = SpatialScanContext::cross_stable_fx_cushion_bps(buy_ex, sell_ex, symbol);
+        let slip_usd =
+            actual_quote * ((ctx.cfg.slippage_buffer_bps + fx_cushion_bps) / dec!(10000));
+        let gross_usd = sell_quote_usdt - actual_quote;
         let net_usd = gross_usd - buy_fee - sell_fee - slip_usd;
         let gross_bps = (gross_usd / actual_quote) * dec!(10000);
         if gross_bps > MAX_RATIONAL_SPATIAL_SPREAD_BPS {
@@ -503,29 +533,37 @@ impl SpatialArbitrageStrategy {
         if maker_bid <= Decimal::ZERO {
             return None;
         }
+        let maker_fx = ctx.quote_fx(maker_ex, symbol);
+        let anchor_fx = ctx.quote_fx(anchor_ex, symbol);
+        let maker_bid_usdt = maker_bid * maker_fx;
+        let maker_ask_usdt = maker_ask * maker_fx;
 
-        let base_qty = (ctx.cfg.target_notional_usd / maker_bid).round_dp(6);
+        let base_qty = (ctx.cfg.target_notional_usd / maker_bid_usdt).round_dp(6);
         if base_qty <= Decimal::ZERO {
             return None;
         }
         let anchor_sell = anchor_perp.vwap_sell_base(base_qty)?;
-        if anchor_sell.avg_price < maker_ask * MAKER_ANCHOR_LEAD_FLOOR {
+        let anchor_sell_usdt = anchor_sell.avg_price * anchor_fx;
+        if anchor_sell_usdt < maker_ask_usdt * MAKER_ANCHOR_LEAD_FLOOR {
             return None;
         }
 
-        let gross_bps = ((anchor_sell.avg_price - maker_bid) / maker_bid) * dec!(10000);
+        let gross_bps = ((anchor_sell_usdt - maker_bid_usdt) / maker_bid_usdt) * dec!(10000);
         if gross_bps <= Decimal::ZERO || gross_bps > MAX_RATIONAL_SPATIAL_SPREAD_BPS {
             return None;
         }
         let anchor_taker_bps = ctx.exchanges.get(anchor_ex).perp_taker_fee_bps;
-        let total_cost_bps = maker_fee_bps + anchor_taker_bps + MAKER_ADVERSE_SELECTION_BPS;
+        let fx_cushion_bps =
+            SpatialScanContext::cross_stable_fx_cushion_bps(maker_ex, anchor_ex, symbol);
+        let total_cost_bps =
+            maker_fee_bps + anchor_taker_bps + MAKER_ADVERSE_SELECTION_BPS + fx_cushion_bps;
         let net_bps = gross_bps - total_cost_bps;
         let min_req_bps = (ctx.cfg.min_net_spread_bps * dec!(0.35)).max(dec!(1.2));
         if net_bps < min_req_bps {
             return None;
         }
 
-        let notional_usd = (base_qty * maker_bid).round_dp(2);
+        let notional_usd = (base_qty * maker_bid_usdt).round_dp(2);
         let expected_profit_usd = ((notional_usd * net_bps) / dec!(10000)).round_dp(4);
         Some(ArbitrageOpportunity {
             id: Uuid::new_v4(),
@@ -597,8 +635,12 @@ impl SpatialArbitrageStrategy {
         if maker_ask <= Decimal::ZERO || maker_bid <= Decimal::ZERO {
             return None;
         }
+        let maker_fx = ctx.quote_fx(maker_ex, symbol);
+        let anchor_fx = ctx.quote_fx(anchor_ex, symbol);
+        let maker_bid_usdt = maker_bid * maker_fx;
+        let maker_ask_usdt = maker_ask * maker_fx;
 
-        let base_qty = (ctx.cfg.target_notional_usd / maker_ask).round_dp(6);
+        let base_qty = (ctx.cfg.target_notional_usd / maker_ask_usdt).round_dp(6);
         if base_qty <= Decimal::ZERO {
             return None;
         }
@@ -612,25 +654,29 @@ impl SpatialArbitrageStrategy {
         }
 
         let anchor_buy = anchor_perp.vwap_buy_base(base_qty)?;
-        if anchor_buy.avg_price <= Decimal::ZERO
-            || anchor_buy.avg_price * MAKER_ANCHOR_LEAD_FLOOR > maker_bid
+        let anchor_buy_usdt = anchor_buy.avg_price * anchor_fx;
+        if anchor_buy_usdt <= Decimal::ZERO
+            || anchor_buy_usdt * MAKER_ANCHOR_LEAD_FLOOR > maker_bid_usdt
         {
             return None;
         }
 
-        let gross_bps = ((maker_ask - anchor_buy.avg_price) / anchor_buy.avg_price) * dec!(10000);
+        let gross_bps = ((maker_ask_usdt - anchor_buy_usdt) / anchor_buy_usdt) * dec!(10000);
         if gross_bps <= Decimal::ZERO || gross_bps > MAX_RATIONAL_SPATIAL_SPREAD_BPS {
             return None;
         }
         let anchor_taker_bps = ctx.exchanges.get(anchor_ex).perp_taker_fee_bps;
-        let total_cost_bps = maker_fee_bps + anchor_taker_bps + MAKER_ADVERSE_SELECTION_BPS;
+        let fx_cushion_bps =
+            SpatialScanContext::cross_stable_fx_cushion_bps(maker_ex, anchor_ex, symbol);
+        let total_cost_bps =
+            maker_fee_bps + anchor_taker_bps + MAKER_ADVERSE_SELECTION_BPS + fx_cushion_bps;
         let net_bps = gross_bps - total_cost_bps;
         let min_req_bps = (ctx.cfg.min_net_spread_bps * dec!(0.35)).max(dec!(1.2));
         if net_bps < min_req_bps {
             return None;
         }
 
-        let notional_usd = (base_qty * maker_ask).round_dp(2);
+        let notional_usd = (base_qty * maker_ask_usdt).round_dp(2);
         let expected_profit_usd = ((notional_usd * net_bps) / dec!(10000)).round_dp(4);
         Some(ArbitrageOpportunity {
             id: Uuid::new_v4(),
@@ -714,8 +760,10 @@ impl SpatialArbitrageStrategy {
     ) -> Option<ArbitrageOpportunity> {
         let buy_book = ctx.fresh_book(buy_ex, symbol, InstrumentType::Perp)?;
         let sell_book = ctx.fresh_book(sell_ex, symbol, InstrumentType::Perp)?;
-        let buy_mid = buy_book.mid_price()?;
-        let sell_mid = sell_book.mid_price()?;
+        let buy_fx = ctx.quote_fx(buy_ex, symbol);
+        let sell_fx = ctx.quote_fx(sell_ex, symbol);
+        let buy_mid = buy_book.mid_price()? * buy_fx;
+        let sell_mid = sell_book.mid_price()? * sell_fx;
         if buy_mid <= Decimal::ZERO {
             return None;
         }
@@ -734,14 +782,15 @@ impl SpatialArbitrageStrategy {
         let (mean_bps, raw_std_bps) = stats_opt?;
         let std_bps = raw_std_bps.max(MIN_STD_DEV_FLOOR_BPS);
 
-        let buy_fill = buy_book.vwap_buy_by_quote(ctx.cfg.target_notional_usd)?;
+        let buy_fill = buy_book.vwap_buy_by_quote((ctx.cfg.target_notional_usd / buy_fx).round_dp(4))?;
         let base_qty = buy_fill.base_qty.round_dp(6);
         if base_qty <= Decimal::ZERO {
             return None;
         }
         let sell_fill = sell_book.vwap_sell_base(base_qty)?;
-        let exec_spread_bps =
-            ((sell_fill.avg_price - buy_fill.avg_price) / buy_fill.avg_price) * dec!(10000);
+        let buy_exec_usdt = buy_fill.avg_price * buy_fx;
+        let sell_exec_usdt = sell_fill.avg_price * sell_fx;
+        let exec_spread_bps = ((sell_exec_usdt - buy_exec_usdt) / buy_exec_usdt) * dec!(10000);
         let reversion_bps = exec_spread_bps - mean_bps;
         if reversion_bps <= Decimal::ZERO || reversion_bps > MAX_RATIONAL_SPATIAL_SPREAD_BPS {
             return None;
@@ -751,16 +800,18 @@ impl SpatialArbitrageStrategy {
         if z_score < MIN_BASIS_ZSCORE {
             return None;
         }
+        let fx_cushion_bps = SpatialScanContext::cross_stable_fx_cushion_bps(buy_ex, sell_ex, symbol);
         let entry_fees_bps = ctx.exchanges.get(buy_ex).perp_taker_fee_bps
             + ctx.exchanges.get(sell_ex).perp_taker_fee_bps
-            + ctx.cfg.slippage_buffer_bps;
+            + ctx.cfg.slippage_buffer_bps
+            + fx_cushion_bps;
         let net_reversion_bps = reversion_bps - entry_fees_bps;
         let min_req_bps = (ctx.cfg.min_net_spread_bps * dec!(0.35)).max(dec!(1.5));
         if net_reversion_bps < min_req_bps {
             return None;
         }
 
-        let notional_usd = (base_qty * buy_fill.avg_price).round_dp(2);
+        let notional_usd = (base_qty * buy_exec_usdt).round_dp(2);
         let expected_profit_usd = ((notional_usd * net_reversion_bps) / dec!(10000)).round_dp(4);
         Some(ArbitrageOpportunity {
             id: Uuid::new_v4(),

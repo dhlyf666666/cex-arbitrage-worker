@@ -92,6 +92,8 @@ pub struct ChainNetworkRoute {
     pub astralx_open: bool,
     #[serde(default = "default_chain_open")]
     pub hotcoin_open: bool,
+    #[serde(default = "default_chain_open")]
+    pub hyperliquid_open: bool,
     pub withdraw_fee_asset: Decimal,
     pub withdraw_fee_usd: Decimal,
     pub confirmations: u32,
@@ -106,6 +108,7 @@ impl ChainNetworkRoute {
             ExchangeId::Bybit => self.bybit_open,
             ExchangeId::Astralx => self.astralx_open,
             ExchangeId::Hotcoin => self.hotcoin_open,
+            ExchangeId::Hyperliquid => self.hyperliquid_open,
         }
     }
 }
@@ -360,6 +363,8 @@ impl InstrumentCatalog {
             ("XRP/USDT", dec!(0.0001), dec!(0.1), dec!(100.0), dec!(5)),
             ("DOGE/USDT", dec!(0.00001), dec!(1.0), dec!(1000.0), dec!(5)),
             ("ARB/USDT", dec!(0.0001), dec!(0.1), dec!(10.0), dec!(5)),
+            ("PAXG/USDT", dec!(0.01), dec!(0.001), dec!(0.01), dec!(10)),
+            ("HYPE/USDT", dec!(0.001), dec!(0.1), dec!(1.0), dec!(10)),
             ("ETH/BTC", dec!(0.00001), dec!(0.0001), dec!(1.0), dec!(5)),
             ("SOL/BTC", dec!(0.000001), dec!(0.01), dec!(1.0), dec!(5)),
             ("SOL/ETH", dec!(0.00001), dec!(0.01), dec!(1.0), dec!(5)),
@@ -425,6 +430,7 @@ impl InstrumentCatalog {
                             },
                         ),
                         ExchangeId::Astralx | ExchangeId::Hotcoin => (dec!(1), astralx_ct, 8),
+                        ExchangeId::Hyperliquid => (step, dec!(1), 1),
                     };
                     map.insert(
                         (ex, sym.to_string(), InstrumentType::Perp),
@@ -455,6 +461,20 @@ impl InstrumentCatalog {
         // Seed multi-chain transfer routing table
         *self.chains.write() = vec![
             ChainNetworkRoute {
+                asset: "USDC".to_string(),
+                chain: "Arbitrum One".to_string(),
+                binance_open: true,
+                okx_open: true,
+                bybit_open: true,
+                astralx_open: false,
+                hotcoin_open: false,
+                hyperliquid_open: true,
+                withdraw_fee_asset: dec!(0.10),
+                withdraw_fee_usd: dec!(0.10),
+                confirmations: 12,
+                eta_secs: 35,
+            },
+            ChainNetworkRoute {
                 asset: "USDT".to_string(),
                 chain: "Arbitrum One".to_string(),
                 binance_open: true,
@@ -462,6 +482,7 @@ impl InstrumentCatalog {
                 bybit_open: true,
                 astralx_open: true,
                 hotcoin_open: true,
+                hyperliquid_open: false,
                 withdraw_fee_asset: dec!(0.10),
                 withdraw_fee_usd: dec!(0.10),
                 confirmations: 12,
@@ -475,6 +496,7 @@ impl InstrumentCatalog {
                 bybit_open: true,
                 astralx_open: true,
                 hotcoin_open: true,
+                hyperliquid_open: false,
                 withdraw_fee_asset: dec!(1.00),
                 withdraw_fee_usd: dec!(1.00),
                 confirmations: 20,
@@ -488,6 +510,7 @@ impl InstrumentCatalog {
                 bybit_open: false, // Example realistic chain maintenance on one venue!
                 astralx_open: true,
                 hotcoin_open: true,
+                hyperliquid_open: false,
                 withdraw_fee_asset: dec!(0.20),
                 withdraw_fee_usd: dec!(0.20),
                 confirmations: 32,
@@ -501,6 +524,7 @@ impl InstrumentCatalog {
                 bybit_open: true,
                 astralx_open: true,
                 hotcoin_open: true,
+                hyperliquid_open: false,
                 withdraw_fee_asset: dec!(0.0001),
                 withdraw_fee_usd: dec!(0.26),
                 confirmations: 12,
@@ -514,6 +538,7 @@ impl InstrumentCatalog {
                 bybit_open: true,
                 astralx_open: true,
                 hotcoin_open: true,
+                hyperliquid_open: true,
                 withdraw_fee_asset: dec!(0.0001),
                 withdraw_fee_usd: dec!(4.80),
                 confirmations: 2,
@@ -527,6 +552,7 @@ impl InstrumentCatalog {
                 bybit_open: true,
                 astralx_open: true,
                 hotcoin_open: true,
+                hyperliquid_open: true,
                 withdraw_fee_asset: dec!(0.008),
                 withdraw_fee_usd: dec!(0.50),
                 confirmations: 32,
@@ -846,6 +872,7 @@ impl InstrumentCatalog {
         total += self.sync_binance_spot().await;
         total += self.sync_binance_perp().await;
         total += self.sync_hotcoin_spot().await;
+        total += self.sync_hyperliquid_markets().await;
         Ok(total)
     }
 
@@ -973,6 +1000,143 @@ impl InstrumentCatalog {
             .await;
         self.replace_market_specs(ExchangeId::Hotcoin, InstrumentType::Spot, list)
     }
+
+    async fn sync_hyperliquid_markets(&self) -> usize {
+        let mut total = 0usize;
+        if let Ok(resp) = self
+            .http
+            .post("https://api.hyperliquid.xyz/info")
+            .json(&serde_json::json!({ "type": "meta" }))
+            .send()
+            .await
+        {
+            if let Ok(val) = resp.json::<Value>().await {
+                let perp_specs = parse_worker_hyperliquid_perp_symbols(&val);
+                total += self.replace_market_specs(
+                    ExchangeId::Hyperliquid,
+                    InstrumentType::Perp,
+                    perp_specs,
+                );
+            }
+        }
+        if let Ok(resp) = self
+            .http
+            .post("https://api.hyperliquid.xyz/info")
+            .json(&serde_json::json!({ "type": "spotMeta" }))
+            .send()
+            .await
+        {
+            if let Ok(val) = resp.json::<Value>().await {
+                let spot_specs = parse_worker_hyperliquid_spot_symbols(&val);
+                total += self.replace_market_specs(
+                    ExchangeId::Hyperliquid,
+                    InstrumentType::Spot,
+                    spot_specs,
+                );
+            }
+        }
+        total
+    }
+}
+
+fn parse_worker_hyperliquid_perp_symbols(val: &Value) -> Vec<InstrumentSpec> {
+    let Some(arr) = val.get("universe").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut list = Vec::with_capacity(arr.len());
+    for item in arr {
+        if item
+            .get("isDelisted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let base = item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_uppercase();
+        if base.is_empty() {
+            continue;
+        }
+        let sz_dec = (item.get("szDecimals").and_then(Value::as_u64).unwrap_or(2) as u32).min(8);
+        let step = Decimal::new(1, sz_dec).normalize();
+        let tick = Decimal::new(1, 6u32.saturating_sub(sz_dec).max(1)).normalize();
+        list.push(InstrumentSpec {
+            exchange: ExchangeId::Hyperliquid,
+            symbol: format!("{}/USDT", base),
+            instrument: InstrumentType::Perp,
+            base_asset: base,
+            quote_asset: "USDT".to_string(),
+            price_tick: tick,
+            qty_step: step,
+            min_qty: step,
+            min_notional_usd: dec!(10),
+            contract_multiplier: dec!(1),
+            funding_interval_hours: 1,
+            deposit_enabled: true,
+            withdraw_enabled: true,
+            quote_deposit_enabled: true,
+            quote_withdraw_enabled: true,
+        });
+    }
+    list
+}
+
+fn parse_worker_hyperliquid_spot_symbols(val: &Value) -> Vec<InstrumentSpec> {
+    let (Some(tokens), Some(universe)) = (val["tokens"].as_array(), val["universe"].as_array())
+    else {
+        return Vec::new();
+    };
+    let mut tok_map: HashMap<u64, (String, u32)> = HashMap::new();
+    for t in tokens {
+        if let (Some(idx), Some(name)) = (t["index"].as_u64(), t["name"].as_str()) {
+            let sz_d = (t["szDecimals"].as_u64().unwrap_or(2) as u32).min(8);
+            tok_map.insert(idx, (name.trim().to_uppercase(), sz_d));
+        }
+    }
+    let mut list = Vec::new();
+    for pair in universe {
+        let Some(pt) = pair["tokens"].as_array() else {
+            continue;
+        };
+        if pt.len() < 2 {
+            continue;
+        }
+        let (Some(b_idx), Some(q_idx)) = (pt[0].as_u64(), pt[1].as_u64()) else {
+            continue;
+        };
+        let (Some((base, sz_dec)), Some((quote_raw, _))) =
+            (tok_map.get(&b_idx), tok_map.get(&q_idx))
+        else {
+            continue;
+        };
+        if !quote_raw.eq_ignore_ascii_case("USDC") || base.is_empty() {
+            continue;
+        }
+        let step = Decimal::new(1, *sz_dec).normalize();
+        let tick = Decimal::new(1, 8u32.saturating_sub(*sz_dec).max(1)).normalize();
+        list.push(InstrumentSpec {
+            exchange: ExchangeId::Hyperliquid,
+            symbol: format!("{}/USDT", base),
+            instrument: InstrumentType::Spot,
+            base_asset: base.clone(),
+            quote_asset: "USDT".to_string(),
+            price_tick: tick,
+            qty_step: step,
+            min_qty: step,
+            min_notional_usd: dec!(10),
+            contract_multiplier: dec!(1),
+            funding_interval_hours: 1,
+            deposit_enabled: true,
+            withdraw_enabled: true,
+            quote_deposit_enabled: true,
+            quote_withdraw_enabled: true,
+        });
+    }
+    list
 }
 
 fn parse_worker_okx_symbols(val: &Value, instrument: InstrumentType) -> Vec<InstrumentSpec> {

@@ -128,6 +128,7 @@ impl SubscriptionTopic {
                 InstrumentType::Spot => format!("market.{}.trade.depth", ex_sym),
                 InstrumentType::Perp => format!("perpetual.depth.{}", ex_sym),
             },
+            ExchangeId::Hyperliquid => format!("l2Book:{}", ex_sym),
         };
 
         Self {

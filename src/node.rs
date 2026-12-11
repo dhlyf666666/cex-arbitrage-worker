@@ -79,6 +79,7 @@ pub fn lease_matches_opportunity(
             "dislocation_wick_sniper" => !rk.starts_with("quant_"),
             "quant_obi_reversal" => rk.starts_with("quant_obi:"),
             "quant_vol_breakout" => rk.starts_with("quant_breakout:"),
+            "quant_hl_cascade" => rk.starts_with("quant_hl_cascade:"),
             _ => false,
         },
     };
@@ -432,6 +433,8 @@ impl WorkerExecutionNode {
                     || o.route_key.starts_with("quant_ml:")
                 {
                     (60_000i64, dec!(3.5))
+                } else if o.route_key.starts_with("quant_hl_cascade:") {
+                    (45_000i64, dec!(3.0))
                 } else if o.route_key.starts_with("quant_obi:") {
                     (20_000i64, dec!(2.5))
                 } else if o.strategy == StrategyKind::FundingRate {

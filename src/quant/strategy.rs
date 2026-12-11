@@ -16,7 +16,9 @@ use crate::quant::{
     QuantPaperStrategyStat, RollingFeatureTracker, SymbolFeatureSnapshot,
     FEATURE_SAMPLE_INTERVAL_MS, LABEL_HORIZON_15M_MS, LABEL_HORIZON_5M_MS,
 };
-use crate::types::{ArbitrageOpportunity, InstrumentType, PlannedLeg, Side, StrategyKind};
+use crate::types::{
+    ArbitrageOpportunity, ExchangeId, InstrumentType, PlannedLeg, Side, StrategyKind,
+};
 
 const MIN_WARM_BARS_FOR_SIGNALS: usize = 4;
 const DEFAULT_QUANT_NOTIONAL_USD: f64 = 1000.0;
@@ -31,6 +33,13 @@ const BREAKOUT_MIN_5M_MOVE_BPS: f32 = 18.0;
 const BREAKOUT_OBI_CONFIRM: f32 = 0.14;
 const BREAKOUT_MAX_CROWDED_FUNDING_BPS: f32 = 5.0;
 const BREAKOUT_MIN_NET_BPS: f32 = 8.0;
+const CASCADE_FLUSH_MIN_1M_MOVE_BPS: f32 = 16.0;
+const CASCADE_FLUSH_MIN_OI_DROP_PCT: f32 = 0.60;
+const CASCADE_FLUSH_OBI_ABSORB: f32 = 0.15;
+const CASCADE_CROWDED_HOURLY_FUNDING_BPS: f32 = 0.90;
+const CASCADE_CROWDED_5M_OI_BUILD_PCT: f32 = 0.80;
+const CASCADE_CROWDED_1M_REVERSAL_BPS: f32 = 8.0;
+const CASCADE_MIN_NET_BPS: f32 = 6.0;
 const ML_MAX_SIGNALS_PER_CYCLE: usize = 2;
 const ML_MIN_NET_FLOOR_BPS: f32 = 4.0;
 const MAX_OPEN_PAPER_TICKETS: usize = 512;
@@ -159,6 +168,11 @@ impl QuantAlphaEngine {
             if let Some(brk_opp) = evaluate_volatility_breakout(snap, now_ms) {
                 signals.push(brk_opp);
             }
+            if let Some(hl_opp) =
+                evaluate_onchain_liquidation_cascade(snap, store, exchanges, now_ms)
+            {
+                signals.push(hl_opp);
+            }
         }
         if let Some(active_ml) = g.ml_trainer.as_ref().and_then(|t| t.active_model()) {
             signals.extend(evaluate_gbdt_ml_signals(&snapshots, &active_ml, now_ms));
@@ -216,7 +230,7 @@ impl QuantAlphaEngine {
         if g.open_tickets.len() >= MAX_OPEN_PAPER_TICKETS {
             g.open_tickets.pop_front();
         }
-        let horizon = if algo_key == "quant_obi" {
+        let horizon = if matches!(algo_key, "quant_obi" | "quant_hl_cascade") {
             self.horizon_obi_ms
         } else {
             self.horizon_trend_ms
@@ -264,6 +278,12 @@ impl QuantAlphaEngine {
                 "量化-机器学习自进化 GBDT",
                 "Quant Self-Evolving GBDT",
                 (self.horizon_trend_ms / 1000) as u64,
+            ),
+            (
+                "quant_hl_cascade",
+                "量化-链上强平瀑布与拥挤反转",
+                "Quant On-Chain Liquidation Cascade",
+                (self.horizon_obi_ms / 1000) as u64,
             ),
         ];
 
@@ -343,6 +363,8 @@ fn classify_quant_algo_key(route_key: &str) -> Option<&'static str> {
         Some("quant_breakout")
     } else if route_key.starts_with("quant_ml:") {
         Some("quant_ml")
+    } else if route_key.starts_with("quant_hl_cascade:") {
+        Some("quant_hl_cascade")
     } else {
         None
     }
@@ -616,6 +638,129 @@ fn evaluate_volatility_breakout(
         }],
         detected_at_ms: now_ms,
     })
+}
+
+/// 规则量化策略 5 (`quant_hl_cascade:`): 基于 Hyperliquid 链上透明持仓量（OI）骤降与 1h 极端资金费拥挤度的强平瀑布反转与拥挤平仓狙击。
+pub fn evaluate_onchain_liquidation_cascade(
+    s: &SymbolFeatureSnapshot,
+    store: &MarketStore,
+    exchanges: &ExchangesConfig,
+    now_ms: i64,
+) -> Option<ArbitrageOpportunity> {
+    let long_flush_rebound = s.ret_1m_bps <= -CASCADE_FLUSH_MIN_1M_MOVE_BPS
+        && s.hl_oi_change_1m_pct <= -CASCADE_FLUSH_MIN_OI_DROP_PCT
+        && s.obi_top10 >= CASCADE_FLUSH_OBI_ABSORB;
+    let short_flush_rebound = s.ret_1m_bps >= CASCADE_FLUSH_MIN_1M_MOVE_BPS
+        && s.hl_oi_change_1m_pct <= -CASCADE_FLUSH_MIN_OI_DROP_PCT
+        && s.obi_top10 <= -CASCADE_FLUSH_OBI_ABSORB;
+    let crowded_long_unwind = s.hl_hourly_funding_bps >= CASCADE_CROWDED_HOURLY_FUNDING_BPS
+        && s.hl_oi_change_5m_pct >= CASCADE_CROWDED_5M_OI_BUILD_PCT
+        && s.ret_1m_bps <= -CASCADE_CROWDED_1M_REVERSAL_BPS;
+    let crowded_short_unwind = s.hl_hourly_funding_bps <= -CASCADE_CROWDED_HOURLY_FUNDING_BPS
+        && s.hl_oi_change_5m_pct >= CASCADE_CROWDED_5M_OI_BUILD_PCT
+        && s.ret_1m_bps >= CASCADE_CROWDED_1M_REVERSAL_BPS;
+
+    let (side, dir_key, reason_zh, raw_gross_bps) = if long_flush_rebound {
+        let g = (s.ret_1m_bps.abs() * 0.72 + s.hl_oi_change_1m_pct.abs() * 6.0).clamp(18.0, 120.0);
+        (Side::Buy, "long", "链上多头连环强平洗盘反转做多", g)
+    } else if short_flush_rebound {
+        let g = (s.ret_1m_bps.abs() * 0.72 + s.hl_oi_change_1m_pct.abs() * 6.0).clamp(18.0, 120.0);
+        (Side::Sell, "short", "链上空头轧空衰竭反转做空", g)
+    } else if crowded_long_unwind {
+        let g = (s.hl_hourly_funding_bps.abs() * 11.0 + s.ret_1m_bps.abs() * 0.55).clamp(16.0, 95.0);
+        (Side::Sell, "short", "1h高资金费多头拥挤踩踏做空", g)
+    } else if crowded_short_unwind {
+        let g = (s.hl_hourly_funding_bps.abs() * 11.0 + s.ret_1m_bps.abs() * 0.55).clamp(16.0, 95.0);
+        (Side::Buy, "long", "1h负资金费空头拥挤逼空做多", g)
+    } else {
+        return None;
+    };
+
+    let (exec_ex, entry_px, fee_bps, spread_bps) =
+        select_cascade_exec_venue(s, side, store, exchanges, now_ms)?;
+    let cost_bps = 2.0 * fee_bps + spread_bps;
+    let net_bps = raw_gross_bps - cost_bps;
+    if net_bps < CASCADE_MIN_NET_BPS || entry_px <= 0.0 {
+        return None;
+    }
+
+    let qty = f64_to_dec(DEFAULT_QUANT_NOTIONAL_USD / entry_px, 6);
+    let profit_usd = f64_to_dec(
+        DEFAULT_QUANT_NOTIONAL_USD * ((net_bps as f64) / 10_000.0),
+        4,
+    );
+    Some(ArbitrageOpportunity {
+        id: Uuid::new_v4(),
+        strategy: StrategyKind::Dislocation,
+        route_key: format!(
+            "quant_hl_cascade:{}:{}:{}",
+            s.symbol,
+            exec_ex.as_str(),
+            dir_key
+        ),
+        summary: format!(
+            "{} {} {} @ {:.4} (OI_1m {:+.2}%, 1h费率 {:+.2}bps, 溢价 {:+.1}bps => 预期 +{:.2} bps)",
+            s.symbol,
+            exec_ex,
+            reason_zh,
+            entry_px,
+            s.hl_oi_change_1m_pct,
+            s.hl_hourly_funding_bps,
+            s.hl_oracle_premium_bps,
+            net_bps
+        ),
+        gross_edge_bps: f64_to_dec(raw_gross_bps as f64, 2),
+        estimated_fees_bps: f64_to_dec(cost_bps as f64, 2),
+        net_edge_bps: f64_to_dec(net_bps as f64, 2),
+        notional_usd: f64_to_dec(DEFAULT_QUANT_NOTIONAL_USD, 2),
+        expected_profit_usd: profit_usd,
+        annualized_yield_pct: None,
+        legs: vec![PlannedLeg {
+            leg_index: 0,
+            exchange: exec_ex,
+            symbol: s.symbol.clone(),
+            instrument: InstrumentType::Perp,
+            side,
+            expected_price: f64_to_dec(entry_px, 6),
+            quantity: qty,
+        }],
+        detected_at_ms: now_ms,
+    })
+}
+
+fn select_cascade_exec_venue(
+    s: &SymbolFeatureSnapshot,
+    side: Side,
+    store: &MarketStore,
+    exchanges: &ExchangesConfig,
+    now_ms: i64,
+) -> Option<(ExchangeId, f64, f32, f32)> {
+    use rust_decimal::prelude::ToPrimitive;
+    let fallback_entry = if side == Side::Buy { s.best_ask } else { s.best_bid };
+    let fallback = (s.primary_exchange, fallback_entry, s.perp_taker_fee_bps, s.spread_bps);
+    if !exchanges.get(ExchangeId::Hyperliquid).enabled {
+        return Some(fallback);
+    }
+    let Some(hl_book) = store.get_book(ExchangeId::Hyperliquid, &s.symbol, InstrumentType::Perp)
+    else {
+        return Some(fallback);
+    };
+    if now_ms.saturating_sub(hl_book.timestamp_ms) > 15_000 {
+        return Some(fallback);
+    }
+    let bid = hl_book.best_bid().and_then(|l| l.price.to_f64()).unwrap_or(0.0);
+    let ask = hl_book.best_ask().and_then(|l| l.price.to_f64()).unwrap_or(0.0);
+    if bid <= 0.0 || ask < bid {
+        return Some(fallback);
+    }
+    let entry = if side == Side::Buy { ask } else { bid };
+    let sp = (((ask - bid) / (0.5 * (bid + ask))) * 10_000.0) as f32;
+    let fee = exchanges
+        .get(ExchangeId::Hyperliquid)
+        .perp_taker_fee_bps
+        .to_f32()
+        .unwrap_or(4.5);
+    Some((ExchangeId::Hyperliquid, entry, fee, sp))
 }
 
 /// 机器学习自进化策略 4 (`quant_ml:`): 使用通过样本外门禁热加载的直方图 GBDT 模型直接预测 15m 扣费净收益。

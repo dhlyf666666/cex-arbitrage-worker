@@ -50,7 +50,7 @@ fn spot_leg_taker_fee_bps(exchanges: &ExchangesConfig, ex: ExchangeId, symbol: &
             ExchangeId::Binance | ExchangeId::Okx | ExchangeId::Bybit => {
                 base_fee_bps.min(TIER1_STABLE_PAIR_FEE_BPS)
             }
-            ExchangeId::Astralx | ExchangeId::Hotcoin => base_fee_bps,
+            ExchangeId::Astralx | ExchangeId::Hotcoin | ExchangeId::Hyperliquid => base_fee_bps,
         };
     }
     base_fee_bps

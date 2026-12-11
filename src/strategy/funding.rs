@@ -18,6 +18,8 @@ const CROSS_PERP_THRESHOLD_RATIO: Decimal = dec!(0.65);
 const CROSS_PERP_HOLDING_HOURS: u32 = 48;
 /// 跨所双永续允许的最大建仓价差偏离上限（超过 150 bps 视为异常脱钩不按吃息建仓）。
 const MAX_RATIONAL_FUNDING_BASIS_BPS: Decimal = dec!(150.0);
+/// 跨越 `USDC` 与 `USDT` 不同稳定币保证金所建仓时的汇率滑点安全垫（bps）。
+const CROSS_STABLE_FUNDING_FX_CUSHION_BPS: Decimal = dec!(0.5);
 
 /// 资金费率类策略只读扫描上下文（收敛方法入参 <= 5 个）。
 struct FundingScanContext<'a> {
@@ -264,30 +266,51 @@ impl FundingRateStrategy {
 
         let long_book = ctx.fresh_book(long_ex, symbol, InstrumentType::Perp)?;
         let short_book = ctx.fresh_book(short_ex, symbol, InstrumentType::Perp)?;
-        let long_buy = long_book.vwap_buy_by_quote(ctx.cfg.target_notional_usd)?;
+        let long_fx = ctx
+            .store
+            .venue_quote_to_usdt_rate_at(long_ex, symbol, ctx.now_ms);
+        let short_fx = ctx
+            .store
+            .venue_quote_to_usdt_rate_at(short_ex, symbol, ctx.now_ms);
+        let long_buy = long_book.vwap_buy_by_quote((ctx.cfg.target_notional_usd / long_fx).round_dp(4))?;
         let base_qty = long_buy.base_qty.round_dp(6);
         if base_qty <= Decimal::ZERO || long_buy.avg_price <= Decimal::ZERO {
             return None;
         }
         let short_sell = short_book.vwap_sell_base(base_qty)?;
 
-        let entry_spread_bps =
-            ((short_sell.avg_price - long_buy.avg_price) / long_buy.avg_price) * dec!(10000);
+        let long_px_usdt = long_buy.avg_price * long_fx;
+        let short_px_usdt = short_sell.avg_price * short_fx;
+        let entry_spread_bps = ((short_px_usdt - long_px_usdt) / long_px_usdt) * dec!(10000);
         if entry_spread_bps < -ctx.cfg.max_adverse_basis_bps
             || entry_spread_bps.abs() > MAX_RATIONAL_FUNDING_BASIS_BPS
         {
             return None;
         }
 
+        let involves_hl =
+            (long_ex == ExchangeId::Hyperliquid) != (short_ex == ExchangeId::Hyperliquid);
+        let fx_cushion_bps = if involves_hl {
+            CROSS_STABLE_FUNDING_FX_CUSHION_BPS
+        } else {
+            Decimal::ZERO
+        };
         let entry_fees_bps = ctx.exchanges.get(long_ex).perp_taker_fee_bps
-            + ctx.exchanges.get(short_ex).perp_taker_fee_bps;
+            + ctx.exchanges.get(short_ex).perp_taker_fee_bps
+            + fx_cushion_bps;
         let gross_edge_bps = expected_carry_48h_bps + entry_spread_bps;
         let net_edge_bps = gross_edge_bps - entry_fees_bps;
         if net_edge_bps < dec!(1.5) {
             return None;
         }
 
-        let actual_notional = (base_qty * long_buy.avg_price).round_dp(2);
+        let cycle_tag = if long_ex == ExchangeId::Hyperliquid || short_ex == ExchangeId::Hyperliquid
+        {
+            " [1h Hourly Carry]"
+        } else {
+            ""
+        };
+        let actual_notional = (base_qty * long_px_usdt).round_dp(2);
         let expected_profit_usd = (actual_notional * (net_edge_bps / dec!(10000))).round_dp(4);
         Some(ArbitrageOpportunity {
             id: Uuid::new_v4(),
@@ -299,8 +322,9 @@ impl FundingRateStrategy {
                 short_ex.as_str()
             ),
             summary: format!(
-                "{} Cross-Perp Carry: Long {} ({:+.2}bps/{}h) / Short {} ({:+.2}bps/{}h) => Equiv +{:.2}bps/8h ({:.1}% APR)",
+                "{} Cross-Perp Carry{}: Long {} ({:+.2}bps/{}h) / Short {} ({:+.2}bps/{}h) => Equiv +{:.2}bps/8h ({:.1}% APR)",
                 symbol,
+                cycle_tag,
                 long_ex,
                 long_bps,
                 long_hrs,

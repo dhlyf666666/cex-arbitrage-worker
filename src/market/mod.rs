@@ -2,6 +2,7 @@ pub mod astralx;
 pub mod binance;
 pub mod bybit;
 pub mod hotcoin;
+pub mod hyperliquid;
 pub mod okx;
 pub mod rtt_prober;
 pub mod simulator;
@@ -142,11 +143,14 @@ fn launch_native_ws_generation(
     if config.exchanges.hotcoin.enabled {
         spawn_sharded_hotcoin_feeds(config, ctx, &perp_candidates, gen_shutdown, &mut handles);
     }
+    if config.exchanges.hyperliquid.enabled {
+        spawn_sharded_hyperliquid_feeds(config, ctx, &perp_candidates, gen_shutdown, &mut handles);
+    }
 
     handles
 }
 
-/// 按分片连接池启动 Binance 现货与永续合约行情通道。
+/// 按分片连接池启动 Binance 现货与永续合约行情通道（自动补齐 `USDC/USDT` 实时汇率与脱锚监控流）。
 fn spawn_sharded_binance_feeds(
     config: &SystemConfig,
     ctx: &WorkerMarketFeedContext,
@@ -155,12 +159,17 @@ fn spawn_sharded_binance_feeds(
     handles: &mut Vec<JoinHandle<()>>,
 ) {
     let cat_ref = ctx.catalog.as_ref();
-    let spot_s = filter_worker_venue_pairs(
+    let mut spot_s = filter_worker_venue_pairs(
         cat_ref,
         ExchangeId::Binance,
         &config.symbols,
         InstrumentType::Spot,
     );
+    for peg_sym in ["USDC/USDT", "FDUSD/USDT"] {
+        if !spot_s.iter().any(|s| s == peg_sym) {
+            spot_s.push(peg_sym.to_string());
+        }
+    }
     let perp_s = filter_worker_venue_pairs(
         cat_ref,
         ExchangeId::Binance,
@@ -343,6 +352,30 @@ fn spawn_sharded_hotcoin_feeds(
             config.exchanges.hotcoin.clone(),
             shard,
             InstrumentType::Perp,
+            ctx.store.clone(),
+            gen_shutdown.clone(),
+        )));
+    }
+}
+
+/// 按分片连接池启动 Hyperliquid L1 永续盘口与 1h 资金费率/链上透明 OI 通道。
+fn spawn_sharded_hyperliquid_feeds(
+    config: &SystemConfig,
+    ctx: &WorkerMarketFeedContext,
+    perp_candidates: &[String],
+    gen_shutdown: &watch::Receiver<bool>,
+    handles: &mut Vec<JoinHandle<()>>,
+) {
+    let perp_s = filter_worker_venue_pairs(
+        ctx.catalog.as_ref(),
+        ExchangeId::Hyperliquid,
+        perp_candidates,
+        InstrumentType::Perp,
+    );
+    for shard in partition_ws_symbol_shards(&perp_s) {
+        handles.push(tokio::spawn(hyperliquid::run_hyperliquid_feed(
+            config.exchanges.hyperliquid.clone(),
+            shard,
             ctx.store.clone(),
             gen_shutdown.clone(),
         )));

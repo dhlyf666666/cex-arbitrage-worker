@@ -22,10 +22,12 @@ pub const LABEL_HORIZON_15M_MS: i64 = 900_000;
 
 const MAX_SERIES_BARS: usize = 72;
 const MAX_BOOK_STALENESS_MS: i64 = 25_000;
-const LIQUID_VENUE_PRIORITY: [ExchangeId; 5] = [
+const MAX_ONCHAIN_TELEMETRY_STALENESS_MS: i64 = 90_000;
+const LIQUID_VENUE_PRIORITY: [ExchangeId; 6] = [
     ExchangeId::Binance,
     ExchangeId::Okx,
     ExchangeId::Bybit,
+    ExchangeId::Hyperliquid,
     ExchangeId::Hotcoin,
     ExchangeId::Astralx,
 ];
@@ -94,6 +96,10 @@ pub struct SymbolFeatureSnapshot {
     pub spot_perp_basis_bps: f32,
     pub funding_rate_bps: f32,
     pub cross_funding_spread_bps: f32,
+    pub hl_oi_change_1m_pct: f32,
+    pub hl_oi_change_5m_pct: f32,
+    pub hl_oracle_premium_bps: f32,
+    pub hl_hourly_funding_bps: f32,
     pub prev_high_15m: f64,
     pub prev_low_15m: f64,
     pub consensus_venues: usize,
@@ -106,10 +112,11 @@ struct TimedBarPoint {
     mid: f64,
 }
 
-/// 维护单币种最近 18 分钟（72 个 15 秒切片）的价格序列以无锁状态外地计算动量、波动率与高低通道。
+/// 维护单币种最近 18 分钟（72 个 15 秒切片）的价格与链上持仓量（OI）序列，计算动量、波动率、高低通道及爆仓去杠杆斜率。
 #[derive(Default)]
 pub struct RollingFeatureTracker {
     series: HashMap<String, VecDeque<TimedBarPoint>>,
+    oi_series: HashMap<String, VecDeque<TimedBarPoint>>,
 }
 
 impl RollingFeatureTracker {
@@ -176,6 +183,9 @@ impl RollingFeatureTracker {
         }
         let (ret_15s, ret_1m, ret_5m, ret_15m, vol_5m, z_5m) =
             compute_rolling_return_stats(ring, mid, now_ms);
+        let bars_count = ring.len();
+        let (hl_oi_1m, hl_oi_5m, hl_prem_bps, hl_hourly_bps) =
+            self.sample_hyperliquid_onchain_features(symbol, store, now_ms);
         let perp_fee_bps = exchanges
             .get(primary_ex)
             .perp_taker_fee_bps
@@ -207,11 +217,63 @@ impl RollingFeatureTracker {
             spot_perp_basis_bps,
             funding_rate_bps: funding_bps,
             cross_funding_spread_bps,
+            hl_oi_change_1m_pct: hl_oi_1m,
+            hl_oi_change_5m_pct: hl_oi_5m,
+            hl_oracle_premium_bps: hl_prem_bps,
+            hl_hourly_funding_bps: hl_hourly_bps,
             prev_high_15m,
             prev_low_15m,
             consensus_venues: venue_mids.len(),
-            bars_count: ring.len(),
+            bars_count,
         })
+    }
+
+    fn sample_hyperliquid_onchain_features(
+        &mut self,
+        symbol: &str,
+        store: &MarketStore,
+        now_ms: i64,
+    ) -> (f32, f32, f32, f32) {
+        let Some(tel) = store.get_onchain_telemetry(ExchangeId::Hyperliquid, symbol) else {
+            return (0.0, 0.0, 0.0, 0.0);
+        };
+        if now_ms.saturating_sub(tel.timestamp_ms) > MAX_ONCHAIN_TELEMETRY_STALENESS_MS {
+            return (0.0, 0.0, 0.0, 0.0);
+        }
+        let cur_oi = tel.open_interest_base.to_f64().unwrap_or(0.0);
+        let prem_bps = tel.oracle_premium_bps.to_f32().unwrap_or(0.0);
+        let hourly_bps = tel.hourly_funding_bps.to_f32().unwrap_or(0.0);
+        if cur_oi <= 0.0 {
+            return (0.0, 0.0, prem_bps, hourly_bps);
+        }
+        let oi_ring = self.oi_series.entry(symbol.to_string()).or_default();
+        let should_append = oi_ring.back().is_none_or(|last| {
+            now_ms.saturating_sub(last.ts_ms) >= FEATURE_SAMPLE_INTERVAL_MS - 500
+        });
+        if should_append {
+            if oi_ring.len() >= MAX_SERIES_BARS {
+                oi_ring.pop_front();
+            }
+            oi_ring.push_back(TimedBarPoint {
+                ts_ms: now_ms,
+                mid: cur_oi,
+            });
+        }
+        let oi_1m = compute_pct_change(oi_ring, cur_oi, now_ms - LABEL_HORIZON_1M_MS);
+        let oi_5m = compute_pct_change(oi_ring, cur_oi, now_ms - LABEL_HORIZON_5M_MS);
+        (oi_1m, oi_5m, prem_bps, hourly_bps)
+    }
+}
+
+fn compute_pct_change(ring: &VecDeque<TimedBarPoint>, cur_val: f64, target_ts_ms: i64) -> f32 {
+    let anchor = ring
+        .iter()
+        .rev()
+        .find(|p| p.ts_ms <= target_ts_ms)
+        .or_else(|| ring.front());
+    match anchor {
+        Some(p) if p.mid > 0.0 => (((cur_val - p.mid) / p.mid) * 100.0).clamp(-50.0, 50.0) as f32,
+        _ => 0.0,
     }
 }
 

@@ -1,4 +1,5 @@
 pub mod coordinator;
+pub mod hyperliquid_signer;
 pub mod live;
 pub mod paper;
 pub mod portfolio;

@@ -68,6 +68,9 @@ pub struct WorkerCli {
     #[arg(long, default_value_t = 8)]
     pub hotcoin_rtt_ms: u64,
 
+    #[arg(long, default_value_t = 9)]
+    pub hyperliquid_rtt_ms: u64,
+
     #[arg(long, default_value = "paper")]
     pub mode: String,
 
@@ -176,6 +179,10 @@ async fn main() -> Result<()> {
         VenueLatencyProbe {
             exchange: ExchangeId::Hotcoin,
             rtt_ms: args.hotcoin_rtt_ms,
+        },
+        VenueLatencyProbe {
+            exchange: ExchangeId::Hyperliquid,
+            rtt_ms: args.hyperliquid_rtt_ms,
         },
     ]);
 

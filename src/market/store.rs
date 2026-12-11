@@ -12,7 +12,7 @@ use tokio::sync::broadcast;
 use crate::runtime::ClusterRuntime;
 use crate::types::{
     split_symbol, ExchangeId, FeedSource, FundingRateTick, InstrumentType, MarketEvent, MarketKey,
-    OrderBookSnapshot, PriceLevel, Side,
+    OnchainPerpTelemetry, OrderBookSnapshot, PriceLevel, Side,
 };
 
 /// 逐笔最优买卖盘（BBO）增量更新参数对象（收敛多字段入参，消除易混位置参数）。
@@ -53,6 +53,9 @@ const TOXIC_JUMP_HARD_BPS: f64 = 6.5;
 const TOXIC_JUMP_SOFT_BPS: f64 = 4.2;
 const TOXIC_OBI_THRESHOLD: f32 = 0.65;
 const DEFAULT_FUNDING_INTERVAL_HOURS: u32 = 8;
+const MAX_FRESH_FX_PEG_AGE_MS: i64 = 120_000;
+const MIN_RATIONAL_USDC_PEG: Decimal = dec!(0.97);
+const MAX_RATIONAL_USDC_PEG: Decimal = dec!(1.03);
 
 #[derive(Clone, Copy, Default)]
 struct MicroPricePoint {
@@ -203,6 +206,7 @@ pub struct MarketStore {
     books: Arc<DashMap<MarketKey, Arc<OrderBookSnapshot>>>,
     funding: Arc<DashMap<(ExchangeId, String), Arc<FundingRateTick>>>,
     funding_intervals: Arc<DashMap<(ExchangeId, String), u32>>,
+    onchain_metrics: Arc<DashMap<(ExchangeId, String), Arc<OnchainPerpTelemetry>>>,
     venue_last_frame_ms: Arc<DashMap<(ExchangeId, InstrumentType), i64>>,
     toxicity_rings: Arc<DashMap<MarketKey, MicroToxicityRing>>,
     venue_counters: Arc<DashMap<ExchangeId, u64>>,
@@ -226,6 +230,7 @@ impl MarketStore {
             books: Arc::new(DashMap::new()),
             funding: Arc::new(DashMap::new()),
             funding_intervals: Arc::new(DashMap::new()),
+            onchain_metrics: Arc::new(DashMap::new()),
             venue_last_frame_ms: Arc::new(DashMap::new()),
             toxicity_rings: Arc::new(DashMap::new()),
             venue_counters: Arc::new(DashMap::new()),
@@ -645,6 +650,60 @@ impl MarketStore {
             .map(|entry| Arc::clone(entry.value()))
     }
 
+    /// 写入链上永续合约透明持仓量（OI）、预言机溢价与冲击价格快照。
+    pub fn update_onchain_telemetry(&self, telemetry: OnchainPerpTelemetry) {
+        let key = (telemetry.exchange, telemetry.symbol.clone());
+        self.onchain_metrics.insert(key, Arc::new(telemetry));
+    }
+
+    /// 读取指定链上交易对的最新持仓量与预言机溢价快照。
+    pub fn get_onchain_telemetry(
+        &self,
+        exchange: ExchangeId,
+        symbol: &str,
+    ) -> Option<Arc<OnchainPerpTelemetry>> {
+        self.onchain_metrics
+            .get(&(exchange, symbol.to_string()))
+            .map(|entry| Arc::clone(entry.value()))
+    }
+
+    /// 按指定参考毫秒时间戳查询主流现货盘口 `1 USDC` 折合 `USDT` 汇率（无新鲜盘口时回退为 `1.0`）。
+    pub fn usdc_to_usdt_rate_at(&self, now_ms: i64) -> Decimal {
+        for ex in [ExchangeId::Binance, ExchangeId::Okx, ExchangeId::Bybit] {
+            let Some(book) = self.get_book(ex, "USDC/USDT", InstrumentType::Spot) else {
+                continue;
+            };
+            if now_ms.saturating_sub(book.timestamp_ms) > MAX_FRESH_FX_PEG_AGE_MS {
+                continue;
+            }
+            if let Some(mid) = book.mid_price() {
+                if mid >= MIN_RATIONAL_USDC_PEG && mid <= MAX_RATIONAL_USDC_PEG {
+                    return mid;
+                }
+            }
+        }
+        Decimal::ONE
+    }
+
+    /// 按指定参考毫秒时间戳将交易所盘口原始计价单位折算为统一 `USDT` 计价乘数。
+    pub fn venue_quote_to_usdt_rate_at(
+        &self,
+        exchange: ExchangeId,
+        symbol: &str,
+        now_ms: i64,
+    ) -> Decimal {
+        if exchange == ExchangeId::Hyperliquid && symbol.ends_with("/USDT") {
+            self.usdc_to_usdt_rate_at(now_ms)
+        } else {
+            Decimal::ONE
+        }
+    }
+
+    /// 将指定交易所盘口原始计价单位折算为统一 `USDT` 计价乘数。
+    pub fn venue_quote_to_usdt_rate(&self, exchange: ExchangeId, symbol: &str) -> Decimal {
+        self.venue_quote_to_usdt_rate_at(exchange, symbol, Utc::now().timestamp_millis())
+    }
+
     pub fn has_fresh_live_book(
         &self,
         exchange: ExchangeId,
@@ -679,10 +738,12 @@ impl MarketStore {
             return Some(dec!(1));
         }
         let pair = format!("{}/USDT", asset.to_uppercase());
-        for ex in ExchangeId::ALL {
-            if let Some(book) = self.get_book(ex, &pair, InstrumentType::Spot) {
-                if let Some(mid) = book.mid_price() {
-                    return Some(mid);
+        for inst in [InstrumentType::Spot, InstrumentType::Perp] {
+            for ex in ExchangeId::ALL {
+                if let Some(book) = self.get_book(ex, &pair, inst) {
+                    if let Some(mid) = book.mid_price() {
+                        return Some(mid * self.venue_quote_to_usdt_rate(ex, &pair));
+                    }
                 }
             }
         }

@@ -12,7 +12,7 @@ const PROBE_INTERVAL_SECS: u64 = 20;
 const PROBE_HTTP_TIMEOUT_MS: u64 = 1_800;
 const PROBE_POOL_IDLE_SECS: u64 = 90;
 
-const EXCHANGE_TIME_ENDPOINTS: [(ExchangeId, &str); 5] = [
+const EXCHANGE_TIME_ENDPOINTS: [(ExchangeId, &str); 6] = [
     (
         ExchangeId::Binance,
         "https://data-api.binance.vision/api/v3/time",
@@ -23,6 +23,10 @@ const EXCHANGE_TIME_ENDPOINTS: [(ExchangeId, &str); 5] = [
     (
         ExchangeId::Hotcoin,
         "https://api.hotcoinfin.com/v1/common/timestamp",
+    ),
+    (
+        ExchangeId::Hyperliquid,
+        "https://api.hyperliquid.xyz/info",
     ),
 ];
 
@@ -77,13 +81,24 @@ fn build_keepalive_probe_client() -> Client {
         .expect("keepalive rtt probe http client")
 }
 
-/// 对单个交易所时间端点执行「1 次预热建连 + 1 次热连接计时」，返回单次源站 HTTPS 往返毫秒数。
-async fn probe_single_warm_https_rtt(client: &Client, url: &str) -> Option<u64> {
-    if let Ok(warm_resp) = client.get(url).send().await {
+/// 对单个交易所端点执行「1 次预热建连 + 1 次热连接计时」，返回单次源站 HTTPS 往返毫秒数。
+async fn probe_single_warm_https_rtt(client: &Client, ex: ExchangeId, url: &str) -> Option<u64> {
+    let send_once = || async {
+        if ex == ExchangeId::Hyperliquid {
+            client
+                .post(url)
+                .json(&serde_json::json!({ "type": "meta" }))
+                .send()
+                .await
+        } else {
+            client.get(url).send().await
+        }
+    };
+    if let Ok(warm_resp) = send_once().await {
         let _ = warm_resp.bytes().await;
     }
     let started = Instant::now();
-    let resp = client.get(url).send().await.ok()?;
+    let resp = send_once().await.ok()?;
     let measured_ms = (started.elapsed().as_millis() as u64).max(1);
     let _ = resp.bytes().await;
     Some(measured_ms)
@@ -96,7 +111,7 @@ async fn probe_all_venues(
 ) -> Vec<VenueLatencyProbe> {
     let mut updated = Vec::with_capacity(EXCHANGE_TIME_ENDPOINTS.len());
     for (ex, url) in EXCHANGE_TIME_ENDPOINTS {
-        match probe_single_warm_https_rtt(client, url).await {
+        match probe_single_warm_https_rtt(client, ex, url).await {
             Some(rtt_ms) => updated.push(VenueLatencyProbe {
                 exchange: ex,
                 rtt_ms,

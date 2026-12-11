@@ -377,7 +377,7 @@ pub fn apply_control_plane_sync(node: &WorkerExecutionNode, sync: &WorkerCommand
                     );
                 }
             }
-            "dislocation_wick_sniper" => {
+            "dislocation_wick_sniper" | "quant_hl_cascade" => {
                 has_dislocation = true;
             }
             _ => {
@@ -450,6 +450,9 @@ pub fn apply_control_plane_sync(node: &WorkerExecutionNode, sync: &WorkerCommand
             }
             if rt.hotcoin_spot_taker_bps > rust_decimal::Decimal::ZERO {
                 cfg.exchanges.hotcoin.taker_fee_bps = rt.hotcoin_spot_taker_bps;
+            }
+            if rt.hyperliquid_spot_taker_bps > rust_decimal::Decimal::ZERO {
+                cfg.exchanges.hyperliquid.taker_fee_bps = rt.hyperliquid_spot_taker_bps;
             }
         } else {
             if let Some(sp) = leased_spatial_spread_override {
@@ -592,6 +595,11 @@ fn sync_worker_credentials(
         rt.hotcoin_key.is_some(),
         "HOTCOIN_API_KEY",
     );
+    clear_if_absent(
+        ExchangeId::Hyperliquid,
+        rt.hyperliquid_secret.is_some(),
+        "HYPERLIQUID_PRIVATE_KEY",
+    );
 
     vault.update(UpdateCredentialsPayload {
         binance_key: rt.binance_key.clone(),
@@ -605,6 +613,8 @@ fn sync_worker_credentials(
         astralx_secret: rt.astralx_secret.clone(),
         hotcoin_key: rt.hotcoin_key.clone(),
         hotcoin_secret: rt.hotcoin_secret.clone(),
+        hyperliquid_key: rt.hyperliquid_key.clone(),
+        hyperliquid_secret: rt.hyperliquid_secret.clone(),
         clear_exchange: None,
     });
 }

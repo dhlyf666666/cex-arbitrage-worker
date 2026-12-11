@@ -68,6 +68,16 @@ maker_fee_bps = "10.0"
 taker_fee_bps = "20.0"
 perp_taker_fee_bps = "6.0"
 
+[exchanges.hyperliquid]
+enabled = true
+spot_ws_url = "wss://api.hyperliquid.xyz/ws"
+perp_ws_url = "wss://api.hyperliquid.xyz/ws"
+spot_rest_url = "https://api.hyperliquid.xyz"
+perp_rest_url = "https://api.hyperliquid.xyz"
+maker_fee_bps = "1.5"
+taker_fee_bps = "7.0"
+perp_taker_fee_bps = "4.5"
+
 [strategies.spatial]
 enabled = true
 min_net_spread_bps = "4.5"

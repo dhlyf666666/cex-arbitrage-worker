@@ -1464,3 +1464,187 @@ async fn test_dynamic_1h_cross_perp_funding_basis_mr_exit_and_wallet_gate() {
         "RiskEngine wired with InstrumentCatalog must block Spot arbitrage on suspended wallet coin"
     );
 }
+
+/// 验证 Worker 数据面 Hyperliquid EIP-712 离线签名、USDC/USDT 汇率折算与 1 小时资金费套利。
+#[test]
+fn test_worker_hyperliquid_eip712_fx_and_1h_funding() {
+    use cex_arbitrage_worker::execution::hyperliquid_signer::{
+        format_hl_wire_decimal, HyperliquidEip712Signer, HyperliquidOrderWire,
+    };
+    use cex_arbitrage_worker::strategy::funding::FundingRateStrategy;
+    use cex_arbitrage_worker::strategy::spatial::SpatialArbitrageStrategy;
+    use cex_arbitrage_worker::types::FundingRateTick;
+
+    let key = "0x0123456789012345678901234567890123456789012345678901234567890123";
+    let signer = HyperliquidEip712Signer::from_private_key_hex(key).unwrap();
+    assert_eq!(signer.address_hex().len(), 42);
+    assert_eq!(format_hl_wire_decimal(dec!(95124.000)), "95124");
+    let wire = HyperliquidOrderWire {
+        asset_id: 0,
+        is_buy: true,
+        limit_px: "95124".to_string(),
+        sz: "0.05".to_string(),
+        reduce_only: false,
+        tif: "Alo",
+        cloid_hex: None,
+    };
+    let signed = signer.sign_order_action(&wire, 1_735_000_000_000, None, true).unwrap();
+    assert!(matches!(signed.signature.v, 27 | 28));
+
+    let node = WorkerExecutionNode::from_system_config(SystemConfig::paper_sandbox_default());
+    let now = Utc::now().timestamp_millis();
+    node.store.update_book(make_book(
+        ExchangeId::Binance,
+        "USDC/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(1.0039), dec!(50_000))],
+        vec![(dec!(1.0041), dec!(50_000))],
+        now,
+    ));
+    node.store.update_book(make_book(
+        ExchangeId::Hyperliquid,
+        "BTC/USDT",
+        InstrumentType::Perp,
+        vec![(dec!(99_990), dec!(5))],
+        vec![(dec!(100_000), dec!(5))],
+        now,
+    ));
+    node.store.update_book(make_book(
+        ExchangeId::Binance,
+        "BTC/USDT",
+        InstrumentType::Perp,
+        vec![(dec!(100_250), dec!(5))],
+        vec![(dec!(100_260), dec!(5))],
+        now,
+    ));
+
+    let cfg = node.config_mgr.get();
+    let opps = SpatialArbitrageStrategy::evaluate_for_symbols(
+        &cfg,
+        &["BTC/USDT".to_string()],
+        &node.store,
+        None,
+        now,
+    );
+    assert!(
+        !opps.iter().any(|o| o.route_key == "perp_spatial:BTC/USDT:hyperliquid:binance"),
+        "USDC/USDT=1.0040 FX normalization must block illusory USDC<USDT spread"
+    );
+
+    node.store
+        .set_funding_interval_hours(ExchangeId::Hyperliquid, "BTC/USDT", 1);
+    node.store
+        .set_funding_interval_hours(ExchangeId::Binance, "BTC/USDT", 8);
+    node.store.update_funding(FundingRateTick {
+        exchange: ExchangeId::Hyperliquid,
+        symbol: "BTC/USDT".to_string(),
+        funding_rate: dec!(0.00025),
+        mark_price: dec!(100_000),
+        index_price: dec!(99_950),
+        next_funding_time_ms: now + 1_800_000,
+        timestamp_ms: now,
+        source: FeedSource::Simulated,
+    });
+    node.store.update_funding(FundingRateTick {
+        exchange: ExchangeId::Binance,
+        symbol: "BTC/USDT".to_string(),
+        funding_rate: dec!(0.0001),
+        mark_price: dec!(100_255),
+        index_price: dec!(100_250),
+        next_funding_time_ms: now + 14_400_000,
+        timestamp_ms: now,
+        source: FeedSource::Simulated,
+    });
+    let f_opps = FundingRateStrategy::evaluate_for_symbols(
+        &cfg.strategies.funding,
+        &["BTC/USDT".to_string()],
+        &node.store,
+        &cfg.exchanges,
+        now,
+    );
+    let hl_carry = f_opps
+        .iter()
+        .find(|o| o.route_key == "cross_funding:BTC/USDT:binance:hyperliquid")
+        .expect("1h Hyperliquid vs 8h Binance funding carry must trigger");
+    assert!(hl_carry.annualized_yield_pct.unwrap() > dec!(200));
+}
+
+/// 验证 Worker 数据面 Hyperliquid 链上 OI 强平瀑布反转信号触发。
+#[test]
+fn test_worker_hyperliquid_onchain_liquidation_cascade() {
+    use cex_arbitrage_worker::types::OnchainPerpTelemetry;
+
+    let node = WorkerExecutionNode::from_system_config(SystemConfig::paper_sandbox_default());
+    let cfg = node.config_mgr.get();
+    let symbols = vec!["SOL/USDT".to_string()];
+    let base_ts = Utc::now().timestamp_millis() - 150_000;
+    for step in 0..6 {
+        let ts = base_ts + step * 16_000;
+        let px = dec!(150.00);
+        node.store.update_onchain_telemetry(OnchainPerpTelemetry {
+            exchange: ExchangeId::Hyperliquid,
+            symbol: "SOL/USDT".to_string(),
+            open_interest_base: dec!(680_000),
+            day_notional_volume_usd: dec!(850_000_000),
+            oracle_price: px,
+            mark_price: px,
+            oracle_premium_bps: dec!(18.5),
+            impact_bid_price: px - dec!(0.02),
+            impact_ask_price: px + dec!(0.02),
+            hourly_funding_bps: dec!(2.8),
+            funding_interval_hours: 1,
+            timestamp_ms: ts,
+        });
+        for ex in [ExchangeId::Hyperliquid, ExchangeId::Binance] {
+            node.store.update_book(make_book(
+                ex,
+                "SOL/USDT",
+                InstrumentType::Perp,
+                vec![(px - dec!(0.02), dec!(500))],
+                vec![(px + dec!(0.02), dec!(500))],
+                ts,
+            ));
+        }
+        let _ = node
+            .quant_engine
+            .poll_cycle(&symbols, &node.store, &cfg.exchanges, ts);
+    }
+
+    let flush_ts = base_ts + 6 * 16_000;
+    let flush_px = dec!(146.20);
+    node.store.update_onchain_telemetry(OnchainPerpTelemetry {
+        exchange: ExchangeId::Hyperliquid,
+        symbol: "SOL/USDT".to_string(),
+        open_interest_base: dec!(650_000),
+        day_notional_volume_usd: dec!(910_000_000),
+        oracle_price: flush_px,
+        mark_price: flush_px,
+        oracle_premium_bps: dec!(-12.0),
+        impact_bid_price: flush_px - dec!(0.02),
+        impact_ask_price: flush_px + dec!(0.02),
+        hourly_funding_bps: dec!(-0.5),
+        funding_interval_hours: 1,
+        timestamp_ms: flush_ts,
+    });
+    for ex in [ExchangeId::Hyperliquid, ExchangeId::Binance] {
+        node.store.update_book(make_book(
+            ex,
+            "SOL/USDT",
+            InstrumentType::Perp,
+            vec![(flush_px - dec!(0.02), dec!(900))],
+            vec![(flush_px + dec!(0.02), dec!(250))],
+            flush_ts,
+        ));
+    }
+    let (_, quant_opps) = node
+        .quant_engine
+        .poll_cycle(&symbols, &node.store, &cfg.exchanges, flush_ts)
+        .expect("16s elapsed poll_cycle must evaluate");
+    assert!(
+        quant_opps
+            .iter()
+            .any(|o| o.route_key.starts_with("quant_hl_cascade:SOL/USDT")),
+        "Worker QuantAlphaEngine must emit quant_hl_cascade signal after OI cascade flush, got {:?}",
+        quant_opps.iter().map(|o| &o.route_key).collect::<Vec<_>>()
+    );
+}

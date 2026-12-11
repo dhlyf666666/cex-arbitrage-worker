@@ -19,6 +19,9 @@ use serde_json::{json, Value};
 use sha2::Sha256;
 
 use crate::config::FeedMode;
+use crate::execution::hyperliquid_signer::{
+    format_hl_wire_decimal, normalize_eth_address, HyperliquidEip712Signer, HyperliquidOrderWire,
+};
 use crate::execution::portfolio::AccountPortfolio;
 use crate::execution::ws_trade::WsTradeMultiplexer;
 use crate::execution::ExchangeExecutor;
@@ -215,6 +218,8 @@ pub struct ExchangeCredentials {
     pub astralx_secret: Option<String>,
     pub hotcoin_key: Option<String>,
     pub hotcoin_secret: Option<String>,
+    pub hyperliquid_key: Option<String>,
+    pub hyperliquid_secret: Option<String>,
 }
 
 impl ExchangeCredentials {
@@ -237,6 +242,8 @@ impl ExchangeCredentials {
             astralx_secret: non_empty("ASTRALX_API_SECRET"),
             hotcoin_key: non_empty("HOTCOIN_API_KEY"),
             hotcoin_secret: non_empty("HOTCOIN_API_SECRET"),
+            hyperliquid_key: non_empty("HYPERLIQUID_WALLET_ADDRESS"),
+            hyperliquid_secret: non_empty("HYPERLIQUID_PRIVATE_KEY"),
         }
     }
 }
@@ -257,6 +264,10 @@ pub struct CredentialsStatusSnapshot {
     pub hotcoin_configured: bool,
     #[serde(default)]
     pub hotcoin_key_masked: String,
+    #[serde(default)]
+    pub hyperliquid_configured: bool,
+    #[serde(default)]
+    pub hyperliquid_key_masked: String,
     pub any_live_ready: bool,
 }
 
@@ -277,6 +288,10 @@ pub struct UpdateCredentialsPayload {
     pub hotcoin_key: Option<String>,
     #[serde(default)]
     pub hotcoin_secret: Option<String>,
+    #[serde(default)]
+    pub hyperliquid_key: Option<String>,
+    #[serde(default)]
+    pub hyperliquid_secret: Option<String>,
     #[serde(default)]
     pub clear_exchange: Option<ExchangeId>,
 }
@@ -310,6 +325,7 @@ impl CredentialVault {
         let byb_ok = g.bybit_key.is_some() && g.bybit_secret.is_some();
         let ast_ok = g.astralx_key.is_some();
         let hot_ok = g.hotcoin_key.is_some() && g.hotcoin_secret.is_some();
+        let hl_ok = g.hyperliquid_secret.is_some();
         CredentialsStatusSnapshot {
             binance_configured: bin_ok,
             binance_key_masked: mask_secret(&g.binance_key),
@@ -321,7 +337,9 @@ impl CredentialVault {
             astralx_key_masked: mask_secret(&g.astralx_key),
             hotcoin_configured: hot_ok,
             hotcoin_key_masked: mask_secret(&g.hotcoin_key),
-            any_live_ready: bin_ok || okx_ok || byb_ok || ast_ok || hot_ok,
+            hyperliquid_configured: hl_ok,
+            hyperliquid_key_masked: mask_secret(&g.hyperliquid_key),
+            any_live_ready: bin_ok || okx_ok || byb_ok || ast_ok || hot_ok || hl_ok,
         }
     }
 
@@ -349,6 +367,10 @@ impl CredentialVault {
                 ExchangeId::Hotcoin => {
                     g.hotcoin_key = None;
                     g.hotcoin_secret = None;
+                }
+                ExchangeId::Hyperliquid => {
+                    g.hyperliquid_key = None;
+                    g.hyperliquid_secret = None;
                 }
             }
         }
@@ -386,6 +408,12 @@ impl CredentialVault {
         }
         if let Some(v) = clean(payload.hotcoin_secret) {
             g.hotcoin_secret = Some(v);
+        }
+        if let Some(v) = clean(payload.hyperliquid_key) {
+            g.hyperliquid_key = Some(v);
+        }
+        if let Some(v) = clean(payload.hyperliquid_secret) {
+            g.hyperliquid_secret = Some(v);
         }
     }
 }
@@ -1201,6 +1229,100 @@ impl LiveRestExecutor {
             req.limit_price.unwrap_or(Decimal::ZERO),
         ))
     }
+
+    /// 通过 EIP-712 Agent 子钱包私钥离线签名向 Hyperliquid L1 `/exchange` 发送 `Alo`(Post-Only) 或 `Ioc` 实盘委托。
+    async fn place_hyperliquid(&self, req: &OrderRequest) -> Result<(String, Decimal, Decimal)> {
+        let creds = self.vault.get();
+        let priv_key = creds
+            .hyperliquid_secret
+            .as_deref()
+            .context("missing HYPERLIQUID_PRIVATE_KEY")?;
+        let signer = HyperliquidEip712Signer::from_private_key_hex(priv_key)?;
+
+        let sys_cfg = self.config_mgr.get();
+        let base_url = sys_cfg
+            .exchanges
+            .hyperliquid
+            .perp_rest_url
+            .trim_end_matches('/');
+        let is_mainnet = !base_url.to_lowercase().contains("testnet");
+        let (asset_id, sz_decimals) = resolve_worker_hl_asset_meta(
+            &self.client,
+            base_url,
+            is_mainnet,
+            req.instrument,
+            &req.symbol,
+        )
+        .await?;
+
+        let raw_px = self.resolve_hyperliquid_order_price(req)?;
+        let rounded_px = round_worker_hl_price_5sigfigs(
+            raw_px,
+            sz_decimals,
+            req.instrument == InstrumentType::Perp,
+        );
+        let rounded_sz = req.quantity.round_dp(sz_decimals);
+        if rounded_sz <= Decimal::ZERO || rounded_px <= Decimal::ZERO {
+            anyhow::bail!("Hyperliquid quantized order size or price is zero");
+        }
+
+        let tif = match req.order_type {
+            OrderType::PostOnly => "Alo",
+            OrderType::IocLimit | OrderType::Market => "Ioc",
+        };
+        let wire = HyperliquidOrderWire {
+            asset_id,
+            is_buy: req.side == Side::Buy,
+            limit_px: format_hl_wire_decimal(rounded_px),
+            sz: format_hl_wire_decimal(rounded_sz),
+            reduce_only: req.is_rollback,
+            tif,
+            cloid_hex: None,
+        };
+        let nonce_ms = Utc::now().timestamp_millis().max(1) as u64;
+        let signed = signer.sign_order_action(&wire, nonce_ms, None, is_mainnet)?;
+
+        let resp: Value = self
+            .client
+            .post(format!("{}/exchange", base_url))
+            .json(&signed)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        parse_worker_hl_order_response(
+            &resp,
+            rounded_sz,
+            rounded_px,
+            req.order_type == OrderType::PostOnly,
+        )
+    }
+
+    fn resolve_hyperliquid_order_price(&self, req: &OrderRequest) -> Result<Decimal> {
+        if let Some(lp) = req.limit_price.filter(|p| *p > Decimal::ZERO) {
+            if req.order_type == OrderType::Market {
+                let slip = if req.side == Side::Buy {
+                    dec!(1.005)
+                } else {
+                    dec!(0.995)
+                };
+                return Ok(lp * slip);
+            }
+            return Ok(lp);
+        }
+        let book = self
+            .store
+            .get_book(ExchangeId::Hyperliquid, &req.symbol, req.instrument)
+            .context("missing live Hyperliquid orderbook for price reference")?;
+        let base_px = match (req.side, req.order_type) {
+            (Side::Buy, OrderType::PostOnly) => book.best_bid().context("empty bid")?.price,
+            (Side::Sell, OrderType::PostOnly) => book.best_ask().context("empty ask")?.price,
+            (Side::Buy, _) => book.best_ask().context("empty ask")?.price * dec!(1.005),
+            (Side::Sell, _) => book.best_bid().context("empty bid")?.price * dec!(0.995),
+        };
+        Ok(base_px)
+    }
 }
 
 fn extract_hotcoin_order_id(resp: &Value, k1: &str, k2: &str, fallback: &str) -> String {
@@ -1745,6 +1867,99 @@ impl LiveRestExecutor {
             is_terminal: is_cancel || matches!(st, 2 | -1 | 4),
         })
     }
+
+    /// 查询或撤销 Hyperliquid L1 `Alo` 被动做市挂单，返回精确的累计成交增量与终态标志。
+    async fn hyperliquid_order_lifecycle(
+        &self,
+        req: &OrderRequest,
+        order_id: &str,
+        is_cancel: bool,
+    ) -> Result<MakerOrderProgress> {
+        let oid_u64 = order_id
+            .trim()
+            .parse::<u64>()
+            .context("invalid Hyperliquid numeric oid")?;
+        let creds = self.vault.get();
+        let priv_key = creds
+            .hyperliquid_secret
+            .as_deref()
+            .context("missing HYPERLIQUID_PRIVATE_KEY")?;
+        let signer = HyperliquidEip712Signer::from_private_key_hex(priv_key)?;
+        let user_addr = match creds
+            .hyperliquid_key
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(addr) => normalize_eth_address(addr)?,
+            None => signer.address_hex().to_string(),
+        };
+
+        let sys_cfg = self.config_mgr.get();
+        let base_url = sys_cfg
+            .exchanges
+            .hyperliquid
+            .perp_rest_url
+            .trim_end_matches('/');
+        let is_mainnet = !base_url.to_lowercase().contains("testnet");
+
+        if is_cancel {
+            let (asset_id, _) = resolve_worker_hl_asset_meta(
+                &self.client,
+                base_url,
+                is_mainnet,
+                req.instrument,
+                &req.symbol,
+            )
+            .await?;
+            let nonce_ms = Utc::now().timestamp_millis().max(1) as u64;
+            let cancel_payload =
+                signer.sign_cancel_action(asset_id, oid_u64, nonce_ms, None, is_mainnet)?;
+            let _ = self
+                .client
+                .post(format!("{}/exchange", base_url))
+                .json(&cancel_payload)
+                .send()
+                .await;
+        }
+
+        let resp: Value = self
+            .client
+            .post(format!("{}/info", base_url))
+            .json(&json!({
+                "type": "orderStatus",
+                "user": user_addr,
+                "oid": oid_u64
+            }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let ord_wrap = &resp["order"];
+        let inner_ord = &ord_wrap["order"];
+        let orig_sz = parse_worker_json_dec(inner_ord.get("origSz")).max(req.quantity);
+        let rem_sz = parse_worker_json_dec(inner_ord.get("sz"));
+        let st_str = ord_wrap
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_lowercase();
+        let filled_qty = if st_str == "filled" {
+            orig_sz
+        } else {
+            (orig_sz - rem_sz).max(Decimal::ZERO)
+        };
+        let px = parse_worker_json_dec(inner_ord.get("limitPx"))
+            .max(req.limit_price.unwrap_or(Decimal::ZERO));
+        let is_terminal = is_cancel
+            || !matches!(st_str.as_str(), "open" | "resting" | "");
+        Ok(MakerOrderProgress {
+            exchange_order_id: order_id.to_string(),
+            filled_qty: filled_qty.normalize(),
+            avg_fill_price: px,
+            is_terminal,
+        })
+    }
 }
 
 #[async_trait]
@@ -1757,6 +1972,7 @@ impl ExchangeExecutor for LiveRestExecutor {
             ExchangeId::Bybit => self.place_bybit(&req).await,
             ExchangeId::Astralx => self.place_astralx(&req).await,
             ExchangeId::Hotcoin => self.place_hotcoin(&req).await,
+            ExchangeId::Hyperliquid => self.place_hyperliquid(&req).await,
         };
 
         let sys_cfg = self.config_mgr.get();
@@ -1862,6 +2078,10 @@ impl ExchangeExecutor for LiveRestExecutor {
                 self.hotcoin_order_lifecycle(req, exchange_order_id, false)
                     .await
             }
+            ExchangeId::Hyperliquid => {
+                self.hyperliquid_order_lifecycle(req, exchange_order_id, false)
+                    .await
+            }
         };
         let progress = res.ok()?;
         self.sync_incremental_maker_fill(req, &progress);
@@ -1891,9 +2111,194 @@ impl ExchangeExecutor for LiveRestExecutor {
                 self.hotcoin_order_lifecycle(req, exchange_order_id, true)
                     .await
             }
+            ExchangeId::Hyperliquid => {
+                self.hyperliquid_order_lifecycle(req, exchange_order_id, true)
+                    .await
+            }
         };
         let progress = res.ok()?;
         self.sync_incremental_maker_fill(req, &progress);
         Some(progress)
     }
+}
+
+type WorkerHlAssetCacheKey = (bool, InstrumentType, String);
+
+fn worker_hl_asset_cache() -> &'static DashMap<WorkerHlAssetCacheKey, (u32, u32)> {
+    static CACHE: std::sync::OnceLock<DashMap<WorkerHlAssetCacheKey, (u32, u32)>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(DashMap::new)
+}
+
+async fn resolve_worker_hl_asset_meta(
+    client: &Client,
+    base_url: &str,
+    is_mainnet: bool,
+    instrument: InstrumentType,
+    symbol: &str,
+) -> Result<(u32, u32)> {
+    let coin = split_symbol(symbol)
+        .map(|(b, _)| b)
+        .unwrap_or(symbol)
+        .trim()
+        .to_uppercase();
+    let cache_key = (is_mainnet, instrument, coin.clone());
+    if let Some(hit) = worker_hl_asset_cache().get(&cache_key) {
+        return Ok(*hit.value());
+    }
+
+    let info_url = format!("{}/info", base_url);
+    if instrument == InstrumentType::Perp {
+        let meta: Value = client
+            .post(&info_url)
+            .json(&json!({ "type": "meta" }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        if let Some(arr) = meta["universe"].as_array() {
+            for (idx, item) in arr.iter().enumerate() {
+                if let Some(name) = item["name"].as_str() {
+                    let sz_d = (item["szDecimals"].as_u64().unwrap_or(3) as u32).min(8);
+                    worker_hl_asset_cache().insert(
+                        (is_mainnet, InstrumentType::Perp, name.trim().to_uppercase()),
+                        (idx as u32, sz_d),
+                    );
+                }
+            }
+        }
+    } else {
+        let meta: Value = client
+            .post(&info_url)
+            .json(&json!({ "type": "spotMeta" }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        cache_worker_hl_spot_meta(&meta, is_mainnet);
+    }
+
+    worker_hl_asset_cache()
+        .get(&cache_key)
+        .map(|v| *v.value())
+        .with_context(|| format!("Hyperliquid asset '{}' not found in L1 universe", coin))
+}
+
+fn cache_worker_hl_spot_meta(meta: &Value, is_mainnet: bool) {
+    let (Some(tokens), Some(universe)) = (meta["tokens"].as_array(), meta["universe"].as_array())
+    else {
+        return;
+    };
+    let mut tok_map: std::collections::HashMap<u64, (String, u32)> =
+        std::collections::HashMap::new();
+    for t in tokens {
+        if let (Some(i), Some(n)) = (t["index"].as_u64(), t["name"].as_str()) {
+            let sz_d = (t["szDecimals"].as_u64().unwrap_or(2) as u32).min(8);
+            tok_map.insert(i, (n.trim().to_uppercase(), sz_d));
+        }
+    }
+    for pair in universe {
+        let Some(pt) = pair["tokens"].as_array() else {
+            continue;
+        };
+        let Some(spot_idx) = pair["index"].as_u64() else {
+            continue;
+        };
+        if let Some(b_idx) = pt.first().and_then(Value::as_u64) {
+            if let Some((base, sz_d)) = tok_map.get(&b_idx) {
+                worker_hl_asset_cache().insert(
+                    (is_mainnet, InstrumentType::Spot, base.clone()),
+                    (10_000 + (spot_idx as u32), *sz_d),
+                );
+            }
+        }
+    }
+}
+
+fn round_worker_hl_price_5sigfigs(raw_px: Decimal, sz_decimals: u32, is_perp: bool) -> Decimal {
+    if raw_px <= Decimal::ZERO {
+        return Decimal::ZERO;
+    }
+    let max_dec = if is_perp {
+        6u32.saturating_sub(sz_decimals)
+    } else {
+        8u32.saturating_sub(sz_decimals)
+    };
+    let px_f = (raw_px.mantissa() as f64) / 10f64.powi(raw_px.scale() as i32);
+    if !px_f.is_finite() || px_f <= 0.0 {
+        return raw_px.round_dp(max_dec);
+    }
+    if px_f >= 100_000.0 {
+        return Decimal::from_f64_retain(px_f.round())
+            .unwrap_or(raw_px)
+            .round_dp(0);
+    }
+    let digits_before = (px_f.log10().floor() as i32) + 1;
+    let sig_dec = (5 - digits_before).max(0) as u32;
+    raw_px.round_dp(sig_dec.min(max_dec))
+}
+
+fn parse_worker_json_dec(v: Option<&Value>) -> Decimal {
+    let Some(val) = v else {
+        return Decimal::ZERO;
+    };
+    if let Some(s) = val.as_str() {
+        Decimal::from_str(s.trim()).unwrap_or(Decimal::ZERO)
+    } else if let Some(f) = val.as_f64() {
+        Decimal::from_f64_retain(f).unwrap_or(Decimal::ZERO)
+    } else {
+        Decimal::ZERO
+    }
+}
+
+fn parse_worker_hl_order_response(
+    resp: &Value,
+    fallback_sz: Decimal,
+    fallback_px: Decimal,
+    is_post_only: bool,
+) -> Result<(String, Decimal, Decimal)> {
+    if resp.get("status").and_then(Value::as_str) != Some("ok") {
+        anyhow::bail!("Hyperliquid /exchange rejected order: {}", resp);
+    }
+    let first_status = resp
+        .get("response")
+        .and_then(|r| r.get("data"))
+        .and_then(|d| d.get("statuses"))
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .context("Hyperliquid order response missing statuses[0]")?;
+
+    if let Some(err_msg) = first_status.get("error").and_then(Value::as_str) {
+        anyhow::bail!("Hyperliquid order status error: {}", err_msg);
+    }
+    if let Some(filled) = first_status.get("filled") {
+        let oid = filled
+            .get("oid")
+            .and_then(Value::as_u64)
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "hl-filled".to_string());
+        let sz = parse_worker_json_dec(filled.get("totalSz"));
+        let px = parse_worker_json_dec(filled.get("avgPx"));
+        return Ok((
+            oid,
+            if sz > Decimal::ZERO { sz } else { fallback_sz },
+            if px > Decimal::ZERO { px } else { fallback_px },
+        ));
+    }
+    if let Some(resting) = first_status.get("resting") {
+        let oid = resting
+            .get("oid")
+            .and_then(Value::as_u64)
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "hl-resting".to_string());
+        let init_qty = if is_post_only {
+            Decimal::ZERO
+        } else {
+            fallback_sz
+        };
+        return Ok((oid, init_qty, fallback_px));
+    }
+    anyhow::bail!("Unrecognized Hyperliquid order status: {}", first_status)
 }
