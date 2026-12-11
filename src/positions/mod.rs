@@ -12,9 +12,24 @@ use crate::execution::portfolio::AccountPortfolio;
 use crate::execution::ExchangeExecutor;
 use crate::market::store::MarketStore;
 use crate::types::{
-    split_symbol, ExchangeId, ExecutionReport, InstrumentType, OrderRequest, OrderType, Side,
-    StrategyKind,
+    split_symbol, ArbitrageOpportunity, ExchangeId, ExecutionReport, InstrumentType, OrderRequest,
+    OrderType, Side, StrategyKind,
 };
+
+/// 跨所永续基差均值回归持仓的最大驻留毫秒数（30 分钟超时强制收敛回收资金）。
+const MAX_BASIS_MR_HOLD_MS: i64 = 1_800_000;
+/// 永续合约单腿触发防强平紧急双边减仓的距离阈值（15%）。
+const MIN_SAFE_LIQ_DISTANCE_PCT: Decimal = dec!(15.0);
+
+struct HedgedEntryParams<'a> {
+    report: &'a ExecutionReport,
+    long_leg: &'a crate::types::LegExecutionResult,
+    short_leg: &'a crate::types::LegExecutionResult,
+    apr_pct: Decimal,
+    funding_interval_hours: u32,
+    position_archetype: String,
+    target_exit_basis_bps: Option<Decimal>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -41,11 +56,25 @@ fn default_breakeven() -> Decimal {
 fn default_funding_hours() -> u32 {
     8
 }
+fn default_long_instrument() -> InstrumentType {
+    InstrumentType::Spot
+}
+fn default_position_archetype() -> String {
+    "spot_perp_funding".to_string()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HedgedPosition {
     pub id: Uuid,
     pub exchange: ExchangeId,
+    #[serde(default)]
+    pub short_exchange: Option<ExchangeId>,
+    #[serde(default = "default_long_instrument")]
+    pub long_instrument: InstrumentType,
+    #[serde(default = "default_position_archetype")]
+    pub position_archetype: String,
+    #[serde(default)]
+    pub target_exit_basis_bps: Option<Decimal>,
     pub symbol: String,
     pub status: PositionStatus,
     pub base_qty: Decimal,
@@ -79,6 +108,13 @@ pub struct HedgedPosition {
     pub close_reason: Option<String>,
 }
 
+impl HedgedPosition {
+    /// 返回空头永续腿所在交易所（同所期现时与 `exchange` 一致，跨所双永续时返回 `short_exchange`）。
+    pub fn short_venue(&self) -> ExchangeId {
+        self.short_exchange.unwrap_or(self.exchange)
+    }
+}
+
 #[derive(Clone)]
 pub struct PositionManager {
     positions: Arc<RwLock<Vec<HedgedPosition>>>,
@@ -101,8 +137,79 @@ impl PositionManager {
 
     pub fn has_open_position(&self, exchange: ExchangeId, symbol: &str) -> bool {
         self.positions.read().iter().any(|p| {
-            p.status == PositionStatus::Open && p.exchange == exchange && p.symbol == symbol
+            p.status == PositionStatus::Open
+                && (p.exchange == exchange || p.short_venue() == exchange)
+                && p.symbol == symbol
         })
+    }
+
+    /// 检查候选资金费率或基差均值回归机会是否已存在同币对对冲持仓，防止重复叠加敞口。
+    pub fn has_open_opportunity_position(&self, opp: &ArbitrageOpportunity) -> bool {
+        let Some(leg0) = opp.legs.first() else {
+            return false;
+        };
+        let short_ex = opp.legs.get(1).map_or(leg0.exchange, |l| l.exchange);
+        self.positions.read().iter().any(|p| {
+            p.status == PositionStatus::Open
+                && p.symbol == leg0.symbol
+                && p.exchange == leg0.exchange
+                && p.short_venue() == short_ex
+                && p.long_instrument == leg0.instrument
+        })
+    }
+
+    /// 统一记录同所期现 (`funding:`)、跨所双永续吃息 (`cross_funding:`) 及跨所基差均值回归 (`basis_mr:`) 对冲持仓。
+    pub fn record_hedged_opportunity_entry(
+        &self,
+        opp: &ArbitrageOpportunity,
+        report: &ExecutionReport,
+        store: &MarketStore,
+    ) {
+        let is_basis_mr = opp.route_key.starts_with("basis_mr:");
+        if report.strategy != StrategyKind::FundingRate && !is_basis_mr {
+            return;
+        }
+        if report.leg_results.len() < 2 {
+            return;
+        }
+        let (long_leg, short_leg) = if report.leg_results[0].side == Side::Buy {
+            (&report.leg_results[0], &report.leg_results[1])
+        } else {
+            (&report.leg_results[1], &report.leg_results[0])
+        };
+        if !long_leg.success || !short_leg.success {
+            return;
+        }
+        let apr_pct = opp.annualized_yield_pct.unwrap_or(Decimal::ZERO);
+        let long_hrs = store.funding_interval_hours(long_leg.exchange, &long_leg.symbol);
+        let short_hrs = store.funding_interval_hours(short_leg.exchange, &short_leg.symbol);
+        let eff_interval = if long_leg.instrument == InstrumentType::Perp {
+            long_hrs.min(short_hrs)
+        } else {
+            short_hrs
+        };
+        let (archetype, target_basis) = if is_basis_mr {
+            let entry_basis = ((short_leg.avg_fill_price - long_leg.avg_fill_price)
+                / long_leg.avg_fill_price)
+                * dec!(10000);
+            let target = (entry_basis - opp.gross_edge_bps * dec!(0.75)).round_dp(2);
+            ("perp_basis_mr".to_string(), Some(target))
+        } else if opp.route_key.starts_with("cross_funding:")
+            || long_leg.instrument == InstrumentType::Perp
+        {
+            ("cross_perp_funding".to_string(), None)
+        } else {
+            ("spot_perp_funding".to_string(), None)
+        };
+        self.upsert_hedged_entry(HedgedEntryParams {
+            report,
+            long_leg,
+            short_leg,
+            apr_pct,
+            funding_interval_hours: eff_interval,
+            position_archetype: archetype,
+            target_exit_basis_bps: target_basis,
+        });
     }
 
     pub fn record_funding_entry(&self, report: &ExecutionReport, apr_pct: Decimal) {
@@ -118,22 +225,49 @@ impl PositionManager {
         if report.strategy != StrategyKind::FundingRate || report.leg_results.len() < 2 {
             return;
         }
-        let spot_leg = &report.leg_results[0];
-        let perp_leg = &report.leg_results[1];
-        if !spot_leg.success || !perp_leg.success {
+        let (long_leg, short_leg) = if report.leg_results[0].side == Side::Buy {
+            (&report.leg_results[0], &report.leg_results[1])
+        } else {
+            (&report.leg_results[1], &report.leg_results[0])
+        };
+        if !long_leg.success || !short_leg.success {
+            return;
+        }
+        let archetype = if long_leg.instrument == InstrumentType::Perp {
+            "cross_perp_funding".to_string()
+        } else {
+            "spot_perp_funding".to_string()
+        };
+        self.upsert_hedged_entry(HedgedEntryParams {
+            report,
+            long_leg,
+            short_leg,
+            apr_pct,
+            funding_interval_hours,
+            position_archetype: archetype,
+            target_exit_basis_bps: None,
+        });
+    }
+
+    fn upsert_hedged_entry(&self, params: HedgedEntryParams<'_>) {
+        let HedgedEntryParams {
+            report,
+            long_leg,
+            short_leg,
+            apr_pct,
+            funding_interval_hours,
+            position_archetype,
+            target_exit_basis_bps,
+        } = params;
+        let qty = long_leg.filled_qty.min(short_leg.filled_qty);
+        if qty <= Decimal::ZERO || long_leg.avg_fill_price <= Decimal::ZERO {
             return;
         }
 
-        let qty = spot_leg.filled_qty.min(perp_leg.filled_qty);
-        if qty <= Decimal::ZERO || spot_leg.avg_fill_price <= Decimal::ZERO {
-            return;
-        }
-
-        let entry_basis_bps = ((perp_leg.avg_fill_price - spot_leg.avg_fill_price)
-            / spot_leg.avg_fill_price)
+        let entry_basis_bps = ((short_leg.avg_fill_price - long_leg.avg_fill_price)
+            / long_leg.avg_fill_price)
             * dec!(10000);
-        let fees = spot_leg.fee_usd + perp_leg.fee_usd;
-        // Round-trip fees (entry + estimated exit) divided by daily funding income
+        let fees = long_leg.fee_usd + short_leg.fee_usd;
         let est_round_trip_fees = fees * dec!(2);
         let daily_yield_usd =
             report.notional_usd * (apr_pct.max(dec!(1.0)) / dec!(100)) / dec!(365);
@@ -151,20 +285,22 @@ impl PositionManager {
         } else {
             1
         };
+        let short_ex_opt = (short_leg.exchange != long_leg.exchange).then_some(short_leg.exchange);
 
-        // If an open position already exists on the same exchange & symbol, merge into it
         let mut guard = self.positions.write();
         if let Some(existing) = guard.iter_mut().find(|p| {
             p.status == PositionStatus::Open
-                && p.exchange == spot_leg.exchange
-                && p.symbol == spot_leg.symbol
+                && p.exchange == long_leg.exchange
+                && p.short_venue() == short_leg.exchange
+                && p.long_instrument == long_leg.instrument
+                && p.symbol == long_leg.symbol
         }) {
             let total_qty = existing.base_qty + qty;
             existing.entry_spot_price = ((existing.entry_spot_price * existing.base_qty)
-                + (spot_leg.avg_fill_price * qty))
+                + (long_leg.avg_fill_price * qty))
                 / total_qty;
             existing.entry_perp_price = ((existing.entry_perp_price * existing.base_qty)
-                + (perp_leg.avg_fill_price * qty))
+                + (short_leg.avg_fill_price * qty))
                 / total_qty;
             existing.base_qty = total_qty.round_dp(6);
             existing.notional_usd = (existing.notional_usd + report.notional_usd).round_dp(2);
@@ -174,16 +310,20 @@ impl PositionManager {
 
         let pos = HedgedPosition {
             id: Uuid::new_v4(),
-            exchange: spot_leg.exchange,
-            symbol: spot_leg.symbol.clone(),
+            exchange: long_leg.exchange,
+            short_exchange: short_ex_opt,
+            long_instrument: long_leg.instrument,
+            position_archetype,
+            target_exit_basis_bps,
+            symbol: long_leg.symbol.clone(),
             status: PositionStatus::Open,
             base_qty: qty.round_dp(6),
             notional_usd: report.notional_usd,
-            entry_spot_price: spot_leg.avg_fill_price,
-            entry_perp_price: perp_leg.avg_fill_price,
+            entry_spot_price: long_leg.avg_fill_price,
+            entry_perp_price: short_leg.avg_fill_price,
             entry_basis_bps: entry_basis_bps.round_dp(2),
-            current_spot_price: spot_leg.avg_fill_price,
-            current_perp_price: perp_leg.avg_fill_price,
+            current_spot_price: long_leg.avg_fill_price,
+            current_perp_price: short_leg.avg_fill_price,
             current_basis_bps: entry_basis_bps.round_dp(2),
             current_apr_pct: apr_pct.round_dp(2),
             leverage: dec!(3.0),
@@ -217,23 +357,42 @@ impl PositionManager {
                 continue;
             }
 
-            if let Some(spot_book) = store.get_book(pos.exchange, &pos.symbol, InstrumentType::Spot)
+            let short_venue = pos.short_venue();
+            if let Some(long_book) =
+                store.get_book(pos.exchange, &pos.symbol, pos.long_instrument)
             {
-                if let Some(bid) = spot_book.best_bid() {
+                if let Some(bid) = long_book.best_bid() {
                     pos.current_spot_price = bid.price;
                 }
             }
-            if let Some(perp_book) = store.get_book(pos.exchange, &pos.symbol, InstrumentType::Perp)
+            if let Some(perp_book) =
+                store.get_book(short_venue, &pos.symbol, InstrumentType::Perp)
             {
                 if let Some(ask) = perp_book.best_ask() {
                     pos.current_perp_price = ask.price;
                 }
             }
-            if let Some(ft) = store.get_funding(pos.exchange, &pos.symbol) {
-                // Adjust APR dynamically for 1h/4h/8h funding interval
-                let cycles_per_day = Decimal::from(24 / pos.funding_interval_hours.max(1));
-                pos.current_apr_pct =
-                    (ft.funding_rate * cycles_per_day * dec!(365) * dec!(100)).round_dp(2);
+            if pos.position_archetype == "cross_perp_funding" {
+                let long_hrs = store.funding_interval_hours(pos.exchange, &pos.symbol);
+                let short_hrs = store.funding_interval_hours(short_venue, &pos.symbol);
+                pos.funding_interval_hours = long_hrs.min(short_hrs).max(1);
+                if let (Some(lft), Some(sft)) = (
+                    store.get_funding(pos.exchange, &pos.symbol),
+                    store.get_funding(short_venue, &pos.symbol),
+                ) {
+                    let net_apr = sft.annualized_yield_pct_for_interval(short_hrs)
+                        - lft.annualized_yield_pct_for_interval(long_hrs);
+                    pos.current_apr_pct = net_apr.round_dp(2);
+                }
+            } else if pos.position_archetype != "perp_basis_mr" {
+                if let Some(ft) = store.get_funding(short_venue, &pos.symbol) {
+                    let dyn_hrs = store
+                        .funding_interval_hours(short_venue, &pos.symbol)
+                        .min(pos.funding_interval_hours.max(1));
+                    pos.funding_interval_hours = dyn_hrs;
+                    pos.current_apr_pct =
+                        ft.annualized_yield_pct_for_interval(dyn_hrs).round_dp(2);
+                }
             }
 
             if pos.current_spot_price > Decimal::ZERO {
@@ -243,15 +402,28 @@ impl PositionManager {
                 .round_dp(2);
             }
 
-            // Compute short perp liquidation price & distance to liquidation (%)
+            // 同时计算空头永续腿与（跨所双永续时的）多头永续腿距强平百分比，取更危险的一侧预警防单边爆仓裸奔
             if pos.current_perp_price > Decimal::ZERO && pos.leverage > Decimal::ZERO {
                 let maint_buffer = dec!(0.018);
-                let liq_px =
+                let short_liq_px =
                     pos.entry_perp_price * (dec!(1) + (dec!(1) / pos.leverage) - maint_buffer);
-                let dist = ((liq_px - pos.current_perp_price) / pos.current_perp_price) * dec!(100);
-                pos.distance_to_liq_pct = dist.max(Decimal::ZERO).round_dp(2);
+                let short_dist =
+                    ((short_liq_px - pos.current_perp_price) / pos.current_perp_price) * dec!(100);
+                let min_dist = if pos.long_instrument == InstrumentType::Perp
+                    && pos.current_spot_price > Decimal::ZERO
+                {
+                    let long_liq_px =
+                        pos.entry_spot_price * (dec!(1) - (dec!(1) / pos.leverage) + maint_buffer);
+                    let long_dist = ((pos.current_spot_price - long_liq_px)
+                        / pos.current_spot_price)
+                        * dec!(100);
+                    short_dist.min(long_dist)
+                } else {
+                    short_dist
+                };
+                pos.distance_to_liq_pct = min_dist.max(Decimal::ZERO).round_dp(2);
                 pos.margin_ratio_pct = (dec!(100)
-                    / (pos.leverage * (dec!(1) + dist / dec!(100)).max(dec!(0.2))))
+                    / (pos.leverage * (dec!(1) + min_dist / dec!(100)).max(dec!(0.2))))
                 .min(dec!(99.9))
                 .round_dp(1);
             }
@@ -266,18 +438,25 @@ impl PositionManager {
                 1
             };
 
-            // Long Spot PnL + Short Perp PnL
-            let spot_leg_pnl = (pos.current_spot_price - pos.entry_spot_price) * pos.base_qty;
-            let perp_leg_pnl = (pos.entry_perp_price - pos.current_perp_price) * pos.base_qty;
-            pos.unrealized_basis_pnl_usd = (spot_leg_pnl + perp_leg_pnl).round_dp(4);
+            let long_leg_pnl = (pos.current_spot_price - pos.entry_spot_price) * pos.base_qty;
+            let short_leg_pnl = (pos.entry_perp_price - pos.current_perp_price) * pos.base_qty;
+            pos.unrealized_basis_pnl_usd = (long_leg_pnl + short_leg_pnl).round_dp(4);
             pos.net_pnl_usd = (pos.unrealized_basis_pnl_usd + pos.accrued_funding_usd
                 - pos.total_fees_usd)
                 .round_dp(4);
 
-            // Black-Swan Shield 5: Emergency auto-deleverage / unwind if perp short approaches liquidation (< 15% distance)!
-            let yield_collapsed =
-                (now_ms - pos.opened_at_ms) > 10_000 && pos.current_apr_pct < auto_exit_apr_pct;
-            if pos.distance_to_liq_pct < dec!(15.0) || yield_collapsed {
+            let should_exit = if pos.distance_to_liq_pct < MIN_SAFE_LIQ_DISTANCE_PCT {
+                true
+            } else if pos.position_archetype == "perp_basis_mr" {
+                let converged = pos
+                    .target_exit_basis_bps
+                    .is_some_and(|target| pos.current_basis_bps <= target);
+                let timed_out = (now_ms - pos.opened_at_ms) > MAX_BASIS_MR_HOLD_MS;
+                converged || timed_out
+            } else {
+                (now_ms - pos.opened_at_ms) > 10_000 && pos.current_apr_pct < auto_exit_apr_pct
+            };
+            if should_exit {
                 to_close.push(pos.id);
             }
         }
@@ -295,29 +474,49 @@ impl PositionManager {
         let mut guard = self.positions.write();
 
         for pos in guard.iter_mut() {
-            if pos.status != PositionStatus::Open {
+            if pos.status != PositionStatus::Open || pos.position_archetype == "perp_basis_mr" {
                 continue;
             }
-            let rate = store
-                .get_funding(pos.exchange, &pos.symbol)
+            let short_venue = pos.short_venue();
+            let short_rate = store
+                .get_funding(short_venue, &pos.symbol)
                 .map(|f| f.funding_rate)
                 .unwrap_or(dec!(0.0003));
-            let mark = pos.current_perp_price.max(pos.entry_perp_price);
-            // Short Perp receives positive funding, pays negative funding
-            let payout = (pos.base_qty * mark * rate).round_dp(4);
+            let short_mark = pos.current_perp_price.max(pos.entry_perp_price);
+            let short_payout = (pos.base_qty * short_mark * short_rate).round_dp(4);
 
+            let long_payout = if pos.long_instrument == InstrumentType::Perp {
+                let long_rate = store
+                    .get_funding(pos.exchange, &pos.symbol)
+                    .map(|f| f.funding_rate)
+                    .unwrap_or(Decimal::ZERO);
+                let long_mark = pos.current_spot_price.max(pos.entry_spot_price);
+                -(pos.base_qty * long_mark * long_rate).round_dp(4)
+            } else {
+                Decimal::ZERO
+            };
+
+            let payout = (short_payout + long_payout).round_dp(4);
             pos.accrued_funding_usd = (pos.accrued_funding_usd + payout).round_dp(4);
             pos.funding_settlements_count += 1;
             pos.net_pnl_usd = (pos.unrealized_basis_pnl_usd + pos.accrued_funding_usd
                 - pos.total_fees_usd)
                 .round_dp(4);
 
-            let cur_usdt = portfolio.spot_balance(pos.exchange, "USDT");
+            let cur_short_usdt = portfolio.spot_balance(short_venue, "USDT");
             portfolio.set_spot_balance(
-                pos.exchange,
+                short_venue,
                 "USDT",
-                (cur_usdt + payout).max(Decimal::ZERO),
+                (cur_short_usdt + short_payout).max(Decimal::ZERO),
             );
+            if long_payout != Decimal::ZERO {
+                let cur_long_usdt = portfolio.spot_balance(pos.exchange, "USDT");
+                portfolio.set_spot_balance(
+                    pos.exchange,
+                    "USDT",
+                    (cur_long_usdt + long_payout).max(Decimal::ZERO),
+                );
+            }
             total_collected += payout;
         }
 
@@ -343,32 +542,33 @@ impl PositionManager {
             anyhow::bail!("Open hedged position {} not found", position_id);
         };
 
-        let sell_spot_req = OrderRequest {
-            client_order_id: format!("close-spot-{}", &Uuid::new_v4().to_string()[..8]),
+        let short_venue = pos.short_venue();
+        let sell_long_req = OrderRequest {
+            client_order_id: format!("close-long-{}", &Uuid::new_v4().to_string()[..8]),
             exchange: pos.exchange,
             symbol: pos.symbol.clone(),
-            instrument: InstrumentType::Spot,
+            instrument: pos.long_instrument,
             side: Side::Sell,
             order_type: OrderType::Market,
             quantity: pos.base_qty,
             limit_price: Some(pos.current_spot_price),
-            is_rollback: false,
+            is_rollback: true,
         };
 
         let cover_perp_req = OrderRequest {
             client_order_id: format!("close-perp-{}", &Uuid::new_v4().to_string()[..8]),
-            exchange: pos.exchange,
+            exchange: short_venue,
             symbol: pos.symbol.clone(),
             instrument: InstrumentType::Perp,
             side: Side::Buy,
             order_type: OrderType::Market,
             quantity: pos.base_qty,
             limit_price: Some(pos.current_perp_price),
-            is_rollback: false,
+            is_rollback: true,
         };
 
         let (spot_res, perp_res) = tokio::join!(
-            executor.execute_order(0, sell_spot_req),
+            executor.execute_order(0, sell_long_req),
             executor.execute_order(1, cover_perp_req),
         );
 

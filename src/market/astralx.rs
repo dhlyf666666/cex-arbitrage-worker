@@ -570,7 +570,7 @@ async fn connect_astralx_once(
         "Connected to AstralX V10 {} WebSocket ({} active pairs)",
         instrument, subscribed_count
     );
-    let mut ping_interval = tokio::time::interval(Duration::from_secs(20));
+    let mut ping_interval = tokio::time::interval(Duration::from_secs(4));
     ping_interval.tick().await;
 
     loop {
@@ -587,13 +587,21 @@ async fn connect_astralx_once(
                 let Some(msg) = msg else {
                     anyhow::bail!("AstralX WS stream closed");
                 };
+                let now_ms = Utc::now().timestamp_millis();
                 match msg? {
                     Message::Text(text) => {
+                        store.record_ws_heartbeat(ExchangeId::Astralx, instrument, now_ms);
                         if let Some(ping_ts) = dispatch_astralx_text_frame(&text, symbols, instrument, &seq_counter, store) {
                             ws.send(Message::Text(json!({ "pong": ping_ts }).to_string())).await?;
                         }
                     }
-                    Message::Ping(payload) => ws.send(Message::Pong(payload)).await?,
+                    Message::Ping(payload) => {
+                        store.record_ws_heartbeat(ExchangeId::Astralx, instrument, now_ms);
+                        ws.send(Message::Pong(payload)).await?;
+                    }
+                    Message::Pong(_) => {
+                        store.record_ws_heartbeat(ExchangeId::Astralx, instrument, now_ms);
+                    }
                     Message::Close(cf) => {
                         let detail = cf
                             .map(|f| format!("code={} reason={}", f.code, f.reason))

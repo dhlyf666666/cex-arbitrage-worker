@@ -34,6 +34,12 @@ const BREAKOUT_MIN_NET_BPS: f32 = 8.0;
 const ML_MAX_SIGNALS_PER_CYCLE: usize = 2;
 const ML_MIN_NET_FLOOR_BPS: f32 = 4.0;
 const MAX_OPEN_PAPER_TICKETS: usize = 512;
+/// GBDT 模型触发跨所套利逆向选择拦截的最低单边预测扣费净收益阈值（bps）。
+const GBDT_TOXIC_VETO_NET_BPS: f32 = 10.0;
+/// 配合 GBDT 触发套利毒流拦截的五档盘口失衡强度阈值。
+const GBDT_TOXIC_OBI5_CONFIRM: f32 = 0.35;
+/// GBDT 特征快照用于套利毒流过滤的最大有效窗口（毫秒）。
+const GBDT_SHIELD_MAX_FEATURE_AGE_MS: i64 = 30_000;
 
 struct PaperMarkoutTicket {
     algo_key: &'static str,
@@ -58,6 +64,7 @@ struct QuantEngineInner {
     last_eval_ms: i64,
     open_tickets: VecDeque<PaperMarkoutTicket>,
     ledgers: HashMap<&'static str, PaperAlgoLedger>,
+    latest_features: HashMap<String, SymbolFeatureSnapshot>,
     ml_trainer: Option<QuantAutoTrainer>,
 }
 
@@ -91,6 +98,7 @@ impl QuantAlphaEngine {
                 last_eval_ms: 0,
                 open_tickets: VecDeque::with_capacity(128),
                 ledgers: HashMap::new(),
+                latest_features: HashMap::new(),
                 ml_trainer: None,
             })),
         }
@@ -122,6 +130,9 @@ impl QuantAlphaEngine {
         if snapshots.is_empty() {
             return Some((snapshots, Vec::new()));
         }
+        for snap in &snapshots {
+            g.latest_features.insert(snap.symbol.clone(), snap.clone());
+        }
 
         let mut signals = Vec::new();
         if let Some(xs_opp) = evaluate_cross_sectional_momentum(&snapshots, now_ms) {
@@ -132,7 +143,18 @@ impl QuantAlphaEngine {
                 continue;
             }
             if let Some(obi_opp) = evaluate_micro_obi_reversal(snap, now_ms) {
-                signals.push(obi_opp);
+                let first_side = obi_opp.legs.first().map_or(Side::Buy, |l| l.side);
+                let against_waterfall = store
+                    .detect_adverse_toxic_jump(
+                        snap.primary_exchange,
+                        &snap.symbol,
+                        first_side.opposite(),
+                        now_ms,
+                    )
+                    .is_some();
+                if !against_waterfall {
+                    signals.push(obi_opp);
+                }
             }
             if let Some(brk_opp) = evaluate_volatility_breakout(snap, now_ms) {
                 signals.push(brk_opp);
@@ -142,6 +164,43 @@ impl QuantAlphaEngine {
             signals.extend(evaluate_gbdt_ml_signals(&snapshots, &active_ml, now_ms));
         }
         Some((snapshots, signals))
+    }
+
+    /// 使用内存热加载的 GBDT 模型与五档盘口失衡对跨所套利机会执行微秒级逆向选择毒流拦截。
+    /// 返回 `true` 表示主盘存在强烈反向趋势延续风险（如从盘买单即将遭遇主盘瀑布击穿），应立即拦截开仓。
+    pub fn is_adverse_for_arbitrage(&self, opp: &ArbitrageOpportunity, now_ms: i64) -> bool {
+        if opp.legs.len() != 2 || opp.route_key.starts_with("quant_") {
+            return false;
+        }
+        if !matches!(opp.strategy, StrategyKind::Spatial | StrategyKind::Dislocation) {
+            return false;
+        }
+        let g = self.inner.lock();
+        let Some(model) = g.ml_trainer.as_ref().and_then(|t| t.active_model()) else {
+            return false;
+        };
+        let first_leg = &opp.legs[0];
+        let Some(snap) = g.latest_features.get(&first_leg.symbol) else {
+            return false;
+        };
+        if now_ms.saturating_sub(snap.timestamp_ms) > GBDT_SHIELD_MAX_FEATURE_AGE_MS
+            || snap.bars_count < MIN_WARM_BARS_FOR_SIGNALS
+        {
+            return false;
+        }
+        let feats = extract_ml_features_from_snapshot(snap);
+        match first_leg.side {
+            Side::Buy => {
+                let pred_anchor_dump = model.predict_short_bps(&feats);
+                pred_anchor_dump >= GBDT_TOXIC_VETO_NET_BPS
+                    && snap.obi_top5 <= -GBDT_TOXIC_OBI5_CONFIRM
+            }
+            Side::Sell => {
+                let pred_anchor_pump = model.predict_long_bps(&feats);
+                pred_anchor_pump >= GBDT_TOXIC_VETO_NET_BPS
+                    && snap.obi_top5 >= GBDT_TOXIC_OBI5_CONFIRM
+            }
+        }
     }
 
     /// 为已通过租约过滤与去重的规则量化信号登记一笔待到期验真的实盘盘口模拟单。

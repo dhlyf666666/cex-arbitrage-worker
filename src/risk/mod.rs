@@ -304,7 +304,7 @@ impl RiskEngine {
         let risk_cfg = &sys_cfg.risk;
         let ceiling = self.master_ceiling.read().clone();
 
-        let current_vol = {
+        let manual_vol = {
             let guard = self.state.lock();
             if guard.circuit_breaker_active {
                 return Err(RiskRejectionReason::CircuitBreakerTripped(
@@ -330,12 +330,34 @@ impl RiskEngine {
             guard.current_volatility_bps_per_sec
         };
 
-        // Shield 3: Volatility Toxicity Shield
+        let live_vol = store
+            .peak_anchor_velocity_bps_per_sec(now_ms)
+            .unwrap_or(Decimal::ZERO);
+        let current_vol = manual_vol.max(live_vol);
+        if live_vol > Decimal::ZERO {
+            self.state.lock().current_volatility_bps_per_sec = live_vol;
+        }
+
+        // Shield 3: Volatility & Adverse Toxic Flow Shield
         if current_vol > ceiling.max_volatility_bps_per_sec {
             return Err(RiskRejectionReason::VolatilityToxicityHigh {
                 current_bps_per_sec: current_vol,
                 max_bps_per_sec: ceiling.max_volatility_bps_per_sec,
             });
+        }
+        if matches!(opp.strategy, StrategyKind::Spatial | StrategyKind::Dislocation)
+            && !opp.route_key.starts_with("quant_")
+        {
+            for leg in &opp.legs {
+                if let Some(jump_bps) =
+                    store.detect_adverse_toxic_jump(leg.exchange, &leg.symbol, leg.side, now_ms)
+                {
+                    return Err(RiskRejectionReason::VolatilityToxicityHigh {
+                        current_bps_per_sec: (jump_bps * dec!(4)).max(ceiling.max_volatility_bps_per_sec + dec!(1)),
+                        max_bps_per_sec: ceiling.max_volatility_bps_per_sec,
+                    });
+                }
+            }
         }
 
         // Shield 2: Stablecoin Depeg Shield (USDC/USDT & FDUSD/USDT parity guard)
@@ -410,6 +432,23 @@ impl RiskEngine {
                     }
                 }
             }
+        } else if opp.strategy == StrategyKind::FundingRate {
+            if let Some(ref cat) = self.catalog {
+                for leg in &opp.legs {
+                    if let Some(diag) =
+                        cat.leg_wallet_diagnosis(leg.exchange, &leg.symbol, leg.instrument)
+                    {
+                        return Err(RiskRejectionReason::SuspiciousSpreadTrap {
+                            symbol: leg.symbol.clone(),
+                            spread_bps: opp.gross_edge_bps,
+                            reason: format!(
+                                "Funding Carry blocked: Wallet transfer suspended on {} for {} ({})",
+                                leg.exchange, leg.symbol, diag
+                            ),
+                        });
+                    }
+                }
+            }
         }
 
         if opp.expected_profit_usd <= Decimal::ZERO || opp.net_edge_bps <= Decimal::ZERO {
@@ -448,22 +487,21 @@ impl RiskEngine {
             });
         }
 
+        let is_funding = opp.strategy == StrategyKind::FundingRate;
         for leg in &opp.legs {
-            let Some(book) = store.get_book(leg.exchange, &leg.symbol, leg.instrument) else {
-                return Err(RiskRejectionReason::StaleMarketData {
-                    exchange: leg.exchange.to_string(),
-                    symbol: leg.symbol.clone(),
-                    age_ms: i64::MAX,
-                    max_ms: risk_cfg.max_book_staleness_ms,
-                });
-            };
-            let age_ms = (now_ms - book.timestamp_ms).max(0);
-            if age_ms > risk_cfg.max_book_staleness_ms {
+            if let Err((age_ms, max_ms)) = store.validate_leg_freshness(
+                leg.exchange,
+                &leg.symbol,
+                leg.instrument,
+                now_ms,
+                is_funding,
+                risk_cfg.max_book_staleness_ms,
+            ) {
                 return Err(RiskRejectionReason::StaleMarketData {
                     exchange: leg.exchange.to_string(),
                     symbol: leg.symbol.clone(),
                     age_ms,
-                    max_ms: risk_cfg.max_book_staleness_ms,
+                    max_ms,
                 });
             }
         }

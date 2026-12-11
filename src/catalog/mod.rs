@@ -926,7 +926,7 @@ impl InstrumentCatalog {
     }
 
     async fn sync_binance_perp(&self) -> usize {
-        let list = self
+        let mut list = self
             .fetch_and_parse_specs_blocking(
                 "https://fapi.binance.com/fapi/v1/exchangeInfo",
                 |val| {
@@ -937,6 +937,30 @@ impl InstrumentCatalog {
                 },
             )
             .await;
+        if let Ok(resp) = self
+            .http
+            .get("https://fapi.binance.com/fapi/v1/fundingInfo")
+            .send()
+            .await
+        {
+            if let Ok(Value::Array(items)) = resp.json::<Value>().await {
+                let mut hours_map = HashMap::with_capacity(items.len());
+                for item in items {
+                    if let (Some(sym), Some(hrs)) = (
+                        item["symbol"].as_str(),
+                        item["fundingIntervalHours"].as_u64(),
+                    ) {
+                        hours_map.insert(sym.to_uppercase(), (hrs as u32).clamp(1, 24));
+                    }
+                }
+                for sp in &mut list {
+                    let compact = format!("{}{}", sp.base_asset, sp.quote_asset);
+                    if let Some(&hrs) = hours_map.get(&compact) {
+                        sp.funding_interval_hours = hrs;
+                    }
+                }
+            }
+        }
         self.replace_market_specs(ExchangeId::Binance, InstrumentType::Perp, list)
     }
 

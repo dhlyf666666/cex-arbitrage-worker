@@ -150,6 +150,16 @@ impl ExchangesConfig {
         };
         bps / dec!(10000)
     }
+
+    /// 计算指定交易所与品种的被动做市（Post-Only Maker）手续费率（小数）。
+    pub fn maker_fee_rate(&self, exchange: ExchangeId, instrument: InstrumentType) -> Decimal {
+        let cfg = self.get(exchange);
+        let bps = match instrument {
+            InstrumentType::Spot => cfg.maker_fee_bps,
+            InstrumentType::Perp => cfg.maker_fee_bps.min(dec!(2.0)),
+        };
+        bps / dec!(10000)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

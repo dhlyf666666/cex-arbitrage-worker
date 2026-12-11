@@ -191,9 +191,10 @@ async fn main() -> Result<()> {
     );
 
     if let Ok(n) = node.catalog.sync_live_exchange_specs().await {
+        node.sync_catalog_funding_intervals_to_store();
         info!(
             synced_specs = n,
-            "工作节点启动期预同步各交易所活跃币对目录完成"
+            "工作节点启动期预同步各交易所活跃币对目录与动态费率周期完成"
         );
     }
 
@@ -217,7 +218,9 @@ async fn main() -> Result<()> {
             tokio::select! {
                 _ = cat_sd.changed() => break,
                 _ = hourly.tick() => {
-                    let _ = cat_node.catalog.sync_live_exchange_specs().await;
+                    if cat_node.catalog.sync_live_exchange_specs().await.is_ok() {
+                        cat_node.sync_catalog_funding_intervals_to_store();
+                    }
                 }
             }
         }

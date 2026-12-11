@@ -12,7 +12,10 @@ use crate::execution::portfolio::AccountPortfolio;
 use crate::execution::ExchangeExecutor;
 use crate::market::store::MarketStore;
 use crate::persistence::ConfigManager;
-use crate::types::{LegExecutionResult, OrderRequest, Side};
+use crate::types::{LegExecutionResult, OrderBookSnapshot, OrderRequest, OrderType, Side, VwapFill};
+
+/// 模拟盘口被动做市单允许贴离买一/卖一的最大偏离比例（超过 15 bps 视为深档挂单无法即时成交）。
+const PAPER_MAKER_TOP_QUEUE_TOLERANCE: Decimal = Decimal::from_parts(15, 0, 0, false, 4);
 
 #[derive(Clone)]
 pub struct PaperExecutor {
@@ -58,7 +61,7 @@ impl PaperExecutor {
         self.armed_fault.store(true, Ordering::SeqCst);
     }
 
-    fn should_inject_failure(&self, leg_index: usize, is_rollback: bool, random_rate: f64) -> bool {
+    fn armed_or_simulated_reject(&self, leg_index: usize, is_rollback: bool, random_rate: f64) -> bool {
         if is_rollback {
             return false;
         }
@@ -78,6 +81,103 @@ impl PaperExecutor {
         }
         false
     }
+
+    fn rejected_leg(
+        leg_index: usize,
+        req: OrderRequest,
+        reason: &str,
+        latency_us: u64,
+    ) -> LegExecutionResult {
+        LegExecutionResult {
+            leg_index,
+            exchange: req.exchange,
+            symbol: req.symbol,
+            instrument: req.instrument,
+            side: req.side,
+            requested_qty: req.quantity,
+            filled_qty: Decimal::ZERO,
+            avg_fill_price: Decimal::ZERO,
+            fee_usd: Decimal::ZERO,
+            success: false,
+            is_rollback: req.is_rollback,
+            exchange_order_id: None,
+            error: Some(reason.to_string()),
+            latency_us,
+        }
+    }
+
+    /// 按订单执行类型（Post-Only 被动挂单、IOC 滑点保护限价单、市价单）模拟真实盘口撮合与拒单边界。
+    fn simulate_book_fill(
+        book: &OrderBookSnapshot,
+        req: &OrderRequest,
+    ) -> std::result::Result<VwapFill, &'static str> {
+        match req.order_type {
+            OrderType::PostOnly => {
+                let limit_px = req
+                    .limit_price
+                    .filter(|p| *p > Decimal::ZERO)
+                    .ok_or("Post-Only order missing valid limit_price")?;
+                match req.side {
+                    Side::Buy => {
+                        if let Some(best_ask) = book.best_ask() {
+                            if limit_px >= best_ask.price {
+                                return Err("Post-Only (GTX) rejected: buy limit crosses best ask");
+                            }
+                        }
+                        if let Some(best_bid) = book.best_bid() {
+                            let floor_px =
+                                best_bid.price * (Decimal::ONE - PAPER_MAKER_TOP_QUEUE_TOLERANCE);
+                            if limit_px < floor_px {
+                                return Err("Post-Only buy quote drifted behind top queue");
+                            }
+                        }
+                    }
+                    Side::Sell => {
+                        if let Some(best_bid) = book.best_bid() {
+                            if limit_px <= best_bid.price {
+                                return Err("Post-Only (GTX) rejected: sell limit crosses best bid");
+                            }
+                        }
+                        if let Some(best_ask) = book.best_ask() {
+                            let ceil_px =
+                                best_ask.price * (Decimal::ONE + PAPER_MAKER_TOP_QUEUE_TOLERANCE);
+                            if limit_px > ceil_px {
+                                return Err("Post-Only sell quote drifted behind top queue");
+                            }
+                        }
+                    }
+                }
+                Ok(VwapFill {
+                    avg_price: limit_px,
+                    base_qty: req.quantity,
+                    quote_qty: req.quantity * limit_px,
+                    worst_price: limit_px,
+                })
+            }
+            OrderType::IocLimit => {
+                let fill = match req.side {
+                    Side::Buy => book.vwap_buy_base(req.quantity),
+                    Side::Sell => book.vwap_sell_base(req.quantity),
+                }
+                .ok_or("Insufficient L2 orderbook depth to fill requested quantity")?;
+                if let Some(limit_px) = req.limit_price.filter(|p| *p > Decimal::ZERO) {
+                    let slipped = match req.side {
+                        Side::Buy => fill.avg_price > limit_px,
+                        Side::Sell => fill.avg_price < limit_px,
+                    };
+                    if slipped {
+                        return Err("IOC limit slippage protection rejected order");
+                    }
+                }
+                Ok(fill)
+            }
+            OrderType::Market => match req.side {
+                Side::Buy => book.vwap_buy_base(req.quantity),
+                Side::Sell => book.vwap_sell_base(req.quantity),
+            }
+            .ok_or("Insufficient L2 orderbook depth to fill requested quantity"),
+        }
+    }
 }
 
 #[async_trait]
@@ -86,80 +186,49 @@ impl ExchangeExecutor for PaperExecutor {
         let start = Instant::now();
         let sys_cfg = self.config_mgr.get();
 
-        if self.should_inject_failure(
+        if self.armed_or_simulated_reject(
             leg_index,
             req.is_rollback,
             sys_cfg.risk.simulated_leg_failure_rate,
         ) {
-            return LegExecutionResult {
+            return Self::rejected_leg(
                 leg_index,
-                exchange: req.exchange,
-                symbol: req.symbol,
-                instrument: req.instrument,
-                side: req.side,
-                requested_qty: req.quantity,
-                filled_qty: Decimal::ZERO,
-                avg_fill_price: Decimal::ZERO,
-                fee_usd: Decimal::ZERO,
-                success: false,
-                is_rollback: req.is_rollback,
-                exchange_order_id: None,
-                error: Some("Exchange IOC liquidity rejected / simulated leg timeout".to_string()),
-                latency_us: start.elapsed().as_micros() as u64 + 180,
-            };
+                req,
+                "Exchange IOC liquidity rejected / simulated leg timeout",
+                start.elapsed().as_micros() as u64 + 180,
+            );
         }
 
         let Some(book) = self
             .store
             .get_book(req.exchange, &req.symbol, req.instrument)
         else {
-            return LegExecutionResult {
+            return Self::rejected_leg(
                 leg_index,
-                exchange: req.exchange,
-                symbol: req.symbol,
-                instrument: req.instrument,
-                side: req.side,
-                requested_qty: req.quantity,
-                filled_qty: Decimal::ZERO,
-                avg_fill_price: Decimal::ZERO,
-                fee_usd: Decimal::ZERO,
-                success: false,
-                is_rollback: req.is_rollback,
-                exchange_order_id: None,
-                error: Some("No active orderbook snapshot for venue/symbol".to_string()),
-                latency_us: start.elapsed().as_micros() as u64,
-            };
+                req,
+                "No active orderbook snapshot for venue/symbol",
+                start.elapsed().as_micros() as u64,
+            );
         };
 
-        let fill_opt = match req.side {
-            Side::Buy => book.vwap_buy_base(req.quantity),
-            Side::Sell => book.vwap_sell_base(req.quantity),
+        let fill = match Self::simulate_book_fill(&book, &req) {
+            Ok(f) => f,
+            Err(reason) => {
+                return Self::rejected_leg(
+                    leg_index,
+                    req,
+                    reason,
+                    start.elapsed().as_micros() as u64,
+                );
+            }
         };
 
-        let Some(fill) = fill_opt else {
-            return LegExecutionResult {
-                leg_index,
-                exchange: req.exchange,
-                symbol: req.symbol,
-                instrument: req.instrument,
-                side: req.side,
-                requested_qty: req.quantity,
-                filled_qty: Decimal::ZERO,
-                avg_fill_price: Decimal::ZERO,
-                fee_usd: Decimal::ZERO,
-                success: false,
-                is_rollback: req.is_rollback,
-                exchange_order_id: None,
-                error: Some(
-                    "Insufficient L2 orderbook depth to fill requested quantity".to_string(),
-                ),
-                latency_us: start.elapsed().as_micros() as u64,
-            };
+        let fee_rate = match req.order_type {
+            OrderType::PostOnly => sys_cfg.exchanges.maker_fee_rate(req.exchange, req.instrument),
+            OrderType::Market | OrderType::IocLimit => {
+                sys_cfg.exchanges.taker_fee_rate(req.exchange, req.instrument)
+            }
         };
-
-        let fee_rate = sys_cfg
-            .exchanges
-            .taker_fee_rate(req.exchange, req.instrument);
         let quote_notional_usd = self.store.quote_to_usd(&req.symbol, fill.quote_qty);
         let fee_usd = (quote_notional_usd * fee_rate).round_dp(6);
 

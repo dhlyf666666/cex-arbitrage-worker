@@ -26,9 +26,10 @@ use crate::market::okx::okx_swap_contract_multiplier;
 use crate::market::store::MarketStore;
 use crate::persistence::ConfigManager;
 use crate::types::{
-    split_symbol, to_exchange_symbol, ExchangeId, InstrumentType, LegExecutionResult, OrderRequest,
-    Side,
+    split_symbol, to_exchange_symbol, ExchangeId, InstrumentType, LegExecutionResult,
+    MakerOrderProgress, OrderRequest, OrderType, Side,
 };
+use dashmap::DashMap;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -398,6 +399,7 @@ pub struct LiveRestExecutor {
     store: MarketStore,
     portfolio: AccountPortfolio,
     ws_trade: WsTradeMultiplexer,
+    settled_maker_fills: Arc<DashMap<String, Decimal>>,
 }
 
 impl LiveRestExecutor {
@@ -423,7 +425,13 @@ impl LiveRestExecutor {
             store,
             portfolio,
             ws_trade,
+            settled_maker_fills: Arc::new(DashMap::new()),
         }
+    }
+
+    /// 暴露私有 WebSocket 成交通知唤醒句柄，供协调器在被动挂单驻留期间零轮询响应成交。
+    pub fn ws_fill_notifier(&self) -> Arc<tokio::sync::Notify> {
+        self.ws_trade.fill_notifier()
     }
 
     /// 收集当前已启用交易所的轻量心跳探针 URL，用于定期预热保持 TLS 连接池处于热就绪态。
@@ -539,14 +547,46 @@ impl LiveRestExecutor {
 
         let symbol = to_exchange_symbol(ExchangeId::Binance, &req.symbol, req.instrument);
         let ts = Utc::now().timestamp_millis();
-        let query = format!(
-            "symbol={}&side={}&type=MARKET&quantity={}&newClientOrderId={}&recvWindow=5000&timestamp={}",
-            symbol,
-            req.side.as_upper(),
-            req.quantity.normalize(),
-            req.client_order_id,
-            ts
-        );
+        let query = match (
+            req.order_type,
+            req.limit_price.filter(|p| *p > Decimal::ZERO),
+        ) {
+            (OrderType::PostOnly, Some(px)) if req.instrument == InstrumentType::Spot => format!(
+                "symbol={}&side={}&type=LIMIT_MAKER&quantity={}&price={}&newClientOrderId={}&recvWindow=5000&timestamp={}",
+                symbol,
+                req.side.as_upper(),
+                req.quantity.normalize(),
+                px.normalize(),
+                req.client_order_id,
+                ts
+            ),
+            (OrderType::PostOnly, Some(px)) => format!(
+                "symbol={}&side={}&type=LIMIT&timeInForce=GTX&quantity={}&price={}&newClientOrderId={}&recvWindow=5000&timestamp={}",
+                symbol,
+                req.side.as_upper(),
+                req.quantity.normalize(),
+                px.normalize(),
+                req.client_order_id,
+                ts
+            ),
+            (OrderType::IocLimit, Some(px)) => format!(
+                "symbol={}&side={}&type=LIMIT&timeInForce=IOC&quantity={}&price={}&newClientOrderId={}&recvWindow=5000&timestamp={}",
+                symbol,
+                req.side.as_upper(),
+                req.quantity.normalize(),
+                px.normalize(),
+                req.client_order_id,
+                ts
+            ),
+            _ => format!(
+                "symbol={}&side={}&type=MARKET&quantity={}&newClientOrderId={}&recvWindow=5000&timestamp={}",
+                symbol,
+                req.side.as_upper(),
+                req.quantity.normalize(),
+                req.client_order_id,
+                ts
+            ),
+        };
         let sig = sign_binance_query(secret, &query);
         let url = format!("{}{}?{}&signature={}", base_url, path, query, sig);
 
@@ -564,10 +604,18 @@ impl LiveRestExecutor {
             .as_i64()
             .map(|id| id.to_string())
             .unwrap_or_else(|| "binance-live".to_string());
-        let executed_qty = resp["executedQty"]
-            .as_str()
-            .and_then(|s| Decimal::from_str(s).ok())
-            .unwrap_or(req.quantity);
+        let parsed_exec = resp
+            .get("executedQty")
+            .and_then(Value::as_str)
+            .and_then(|s| Decimal::from_str(s).ok());
+        let executed_qty = match parsed_exec {
+            Some(q) => q,
+            None if req.order_type == OrderType::PostOnly => Decimal::ZERO,
+            None => req.quantity,
+        };
+        if req.order_type == OrderType::IocLimit && executed_qty <= Decimal::ZERO {
+            anyhow::bail!("Binance IOC order expired with zero fill: {}", resp);
+        }
         let quote_qty = resp["cummulativeQuoteQty"]
             .as_str()
             .and_then(|s| Decimal::from_str(s).ok())
@@ -616,11 +664,26 @@ impl LiveRestExecutor {
             "tdMode": td_mode,
             "clOrdId": req.client_order_id.replace('-', ""),
             "side": side,
-            "ordType": "market",
             "sz": sz_str,
         });
-        if req.instrument == InstrumentType::Spot {
-            body_json["tgtCcy"] = json!("base_ccy");
+        match (
+            req.order_type,
+            req.limit_price.filter(|p| *p > Decimal::ZERO),
+        ) {
+            (OrderType::PostOnly, Some(px)) => {
+                body_json["ordType"] = json!("post_only");
+                body_json["px"] = json!(px.normalize().to_string());
+            }
+            (OrderType::IocLimit, Some(px)) => {
+                body_json["ordType"] = json!("ioc");
+                body_json["px"] = json!(px.normalize().to_string());
+            }
+            _ => {
+                body_json["ordType"] = json!("market");
+                if req.instrument == InstrumentType::Spot {
+                    body_json["tgtCcy"] = json!("base_ccy");
+                }
+            }
         }
         let body_str = body_json.to_string();
         let path = "/api/v5/trade/order";
@@ -651,7 +714,12 @@ impl LiveRestExecutor {
             .unwrap_or("okx-live")
             .to_string();
         let fallback_px = req.limit_price.unwrap_or(Decimal::ZERO);
-        Ok((ord_id, req.quantity, fallback_px))
+        let init_qty = if req.order_type == OrderType::PostOnly {
+            Decimal::ZERO
+        } else {
+            req.quantity
+        };
+        Ok((ord_id, init_qty, fallback_px))
     }
 
     async fn place_bybit(&self, req: &OrderRequest) -> Result<(String, Decimal, Decimal)> {
@@ -683,12 +751,29 @@ impl LiveRestExecutor {
             "category": category,
             "symbol": symbol,
             "side": side,
-            "orderType": "Market",
             "qty": req.quantity.normalize().to_string(),
             "orderLinkId": req.client_order_id,
         });
-        if req.instrument == InstrumentType::Spot {
-            payload["marketUnit"] = json!("baseCoin");
+        match (
+            req.order_type,
+            req.limit_price.filter(|p| *p > Decimal::ZERO),
+        ) {
+            (OrderType::PostOnly, Some(px)) => {
+                payload["orderType"] = json!("Limit");
+                payload["timeInForce"] = json!("PostOnly");
+                payload["price"] = json!(px.normalize().to_string());
+            }
+            (OrderType::IocLimit, Some(px)) => {
+                payload["orderType"] = json!("Limit");
+                payload["timeInForce"] = json!("IOC");
+                payload["price"] = json!(px.normalize().to_string());
+            }
+            _ => {
+                payload["orderType"] = json!("Market");
+                if req.instrument == InstrumentType::Spot {
+                    payload["marketUnit"] = json!("baseCoin");
+                }
+            }
         }
 
         let body_str = payload.to_string();
@@ -720,7 +805,12 @@ impl LiveRestExecutor {
             .unwrap_or("bybit-live")
             .to_string();
         let fallback_px = req.limit_price.unwrap_or(Decimal::ZERO);
-        Ok((ord_id, req.quantity, fallback_px))
+        let init_qty = if req.order_type == OrderType::PostOnly {
+            Decimal::ZERO
+        } else {
+            req.quantity
+        };
+        Ok((ord_id, init_qty, fallback_px))
     }
 
     async fn place_astralx(&self, req: &OrderRequest) -> Result<(String, Decimal, Decimal)> {
@@ -751,12 +841,23 @@ impl LiveRestExecutor {
                 params.insert("recvWindow".to_string(), "5000".to_string());
                 params.insert("timestamp".to_string(), ts.to_string());
 
-                if let Some(px) = req.limit_price.filter(|p| *p > Decimal::ZERO) {
-                    params.insert("type".to_string(), "LIMIT".to_string());
-                    params.insert("price".to_string(), px.normalize().to_string());
-                    params.insert("timeInForce".to_string(), "IOC".to_string());
-                } else {
-                    params.insert("type".to_string(), "MARKET".to_string());
+                match (
+                    req.order_type,
+                    req.limit_price.filter(|p| *p > Decimal::ZERO),
+                ) {
+                    (OrderType::PostOnly, Some(px)) => {
+                        params.insert("type".to_string(), "LIMIT".to_string());
+                        params.insert("price".to_string(), px.normalize().to_string());
+                        params.insert("timeInForce".to_string(), "GTX".to_string());
+                    }
+                    (OrderType::IocLimit, Some(px)) => {
+                        params.insert("type".to_string(), "LIMIT".to_string());
+                        params.insert("price".to_string(), px.normalize().to_string());
+                        params.insert("timeInForce".to_string(), "IOC".to_string());
+                    }
+                    _ => {
+                        params.insert("type".to_string(), "MARKET".to_string());
+                    }
                 }
 
                 let (query, sig) = sign_astralx_query(&params, secret);
@@ -796,12 +897,15 @@ impl LiveRestExecutor {
                         anyhow::anyhow!("AstralX Spot order missing orderId: {}", resp)
                     })?;
 
-                let exec_qty = payload
+                let parsed_exec = payload
                     .get("executedQty")
                     .and_then(Value::as_str)
-                    .and_then(|s| Decimal::from_str(s).ok())
-                    .filter(|q| *q > Decimal::ZERO)
-                    .unwrap_or(req.quantity);
+                    .and_then(|s| Decimal::from_str(s).ok());
+                let exec_qty = match parsed_exec {
+                    Some(q) => q,
+                    None if req.order_type == OrderType::PostOnly => Decimal::ZERO,
+                    None => req.quantity,
+                };
                 let avg_px = payload
                     .get("avgPrice")
                     .or_else(|| payload.get("price"))
@@ -823,21 +927,31 @@ impl LiveRestExecutor {
                     (Side::Sell, true) => "SELL_CLOSE",
                 };
 
+                let tif = if req.order_type == OrderType::PostOnly {
+                    "GTX"
+                } else {
+                    "IOC"
+                };
                 let mut params = BTreeMap::new();
                 params.insert("symbol".to_string(), symbol);
                 params.insert("side".to_string(), side.to_string());
                 params.insert("orderType".to_string(), "LIMIT".to_string());
                 params.insert("quantity".to_string(), contracts.normalize().to_string());
                 params.insert("leverage".to_string(), "1".to_string());
-                params.insert("timeInForce".to_string(), "IOC".to_string());
+                params.insert("timeInForce".to_string(), tif.to_string());
                 params.insert("clientOrderId".to_string(), clean_cid);
                 params.insert("isCross".to_string(), "true".to_string());
                 params.insert("recvWindow".to_string(), "5000".to_string());
                 params.insert("timestamp".to_string(), ts.to_string());
 
-                if let Some(px) = req.limit_price.filter(|p| *p > Decimal::ZERO) {
-                    params.insert("priceType".to_string(), "INPUT".to_string());
-                    params.insert("price".to_string(), px.normalize().to_string());
+                if req.order_type != OrderType::Market {
+                    if let Some(px) = req.limit_price.filter(|p| *p > Decimal::ZERO) {
+                        params.insert("priceType".to_string(), "INPUT".to_string());
+                        params.insert("price".to_string(), px.normalize().to_string());
+                    } else {
+                        params.insert("priceType".to_string(), "MARKET".to_string());
+                        params.insert("price".to_string(), "0".to_string());
+                    }
                 } else {
                     params.insert("priceType".to_string(), "MARKET".to_string());
                     params.insert("price".to_string(), "0".to_string());
@@ -879,13 +993,15 @@ impl LiveRestExecutor {
                             .or_else(|| v.as_i64().map(|n| n.to_string()))
                     })
                     .unwrap_or_else(|| "astralx-perp-live".to_string());
-                let exec_contracts = data
+                let parsed_contracts = data
                     .get("executeQty")
-                    .or_else(|| data.get("origQty"))
                     .and_then(Value::as_str)
-                    .and_then(|s| Decimal::from_str(s).ok())
-                    .filter(|q| *q > Decimal::ZERO)
-                    .unwrap_or(contracts);
+                    .and_then(|s| Decimal::from_str(s).ok());
+                let exec_contracts = match parsed_contracts {
+                    Some(q) => q,
+                    None if req.order_type == OrderType::PostOnly => Decimal::ZERO,
+                    None => contracts,
+                };
                 let filled_base_qty = (exec_contracts * mult).normalize();
                 let avg_px = data
                     .get("avgPrice")
@@ -998,7 +1114,12 @@ impl LiveRestExecutor {
             anyhow::bail!("Hotcoin Spot order rejected: {}", resp);
         }
         let ord_id = extract_hotcoin_order_id(&resp, "ID", "orderId", "hotcoin-spot-live");
-        Ok((ord_id, req.quantity, trade_px))
+        let init_qty = if req.order_type == OrderType::PostOnly {
+            Decimal::ZERO
+        } else {
+            req.quantity
+        };
+        Ok((ord_id, init_qty, trade_px))
     }
 
     async fn place_hotcoin_perp(
@@ -1019,9 +1140,13 @@ impl LiveRestExecutor {
             (Side::Buy, true) => "close_short",
             (Side::Sell, true) => "close_long",
         };
-        let (ord_type, px_str) = match req.limit_price.filter(|p| *p > Decimal::ZERO) {
-            Some(px) => ("10", px.normalize().to_string()),
-            None => ("11", "0".to_string()),
+        let (ord_type, px_str, ioc_flag, be_maker_flag) = match (
+            req.order_type,
+            req.limit_price.filter(|p| *p > Decimal::ZERO),
+        ) {
+            (OrderType::PostOnly, Some(px)) => ("10", px.normalize().to_string(), 0, 1),
+            (OrderType::IocLimit, Some(px)) => ("10", px.normalize().to_string(), 1, 0),
+            _ => ("11", "0".to_string(), 1, 0),
         };
 
         let path = format!("/api/v1/perpetual/products/{}/order", contract_code);
@@ -1045,8 +1170,8 @@ impl LiveRestExecutor {
             "side": side,
             "price": px_str,
             "amount": contracts.normalize().to_string(),
-            "ioc": 1,
-            "beMaker": 0,
+            "ioc": ioc_flag,
+            "beMaker": be_maker_flag,
             "clientOid": req.client_order_id.replace('-', "")
         });
         let resp: Value = self
@@ -1065,7 +1190,11 @@ impl LiveRestExecutor {
             anyhow::bail!("Hotcoin Perp order rejected: {}", resp);
         }
         let ord_id = extract_hotcoin_order_id(&resp, "orderId", "id", "hotcoin-perp-live");
-        let filled_base_qty = (contracts * mult).normalize();
+        let filled_base_qty = if req.order_type == OrderType::PostOnly {
+            Decimal::ZERO
+        } else {
+            (contracts * mult).normalize()
+        };
         Ok((
             ord_id,
             filled_base_qty,
@@ -1083,6 +1212,539 @@ fn extract_hotcoin_order_id(resp: &Value, k1: &str, k2: &str, fallback: &str) ->
                 .or_else(|| v.as_i64().map(|n| n.to_string()))
         })
         .unwrap_or_else(|| fallback.to_string())
+}
+
+impl LiveRestExecutor {
+    /// 将被动挂单在驻留或撤单后新增的成交数量增量记入本地组合账本，确保部分成交场景零重算、零漏记。
+    fn sync_incremental_maker_fill(&self, req: &OrderRequest, progress: &MakerOrderProgress) {
+        let prev = self
+            .settled_maker_fills
+            .get(&progress.exchange_order_id)
+            .map(|e| *e.value())
+            .unwrap_or(Decimal::ZERO);
+        let delta = (progress.filled_qty - prev).max(Decimal::ZERO);
+        if delta > Decimal::ZERO {
+            let px = if progress.avg_fill_price > Decimal::ZERO {
+                progress.avg_fill_price
+            } else {
+                req.limit_price.unwrap_or(Decimal::ZERO)
+            };
+            let fee_rate = self
+                .config_mgr
+                .get()
+                .exchanges
+                .maker_fee_rate(req.exchange, req.instrument);
+            let notional_usd = self.store.quote_to_usd(&req.symbol, delta * px);
+            let fee_usd = (notional_usd * fee_rate).round_dp(6);
+            self.portfolio.apply_fill(
+                req.exchange,
+                &req.symbol,
+                req.instrument,
+                req.side,
+                delta,
+                px,
+                fee_usd,
+            );
+            self.settled_maker_fills
+                .insert(progress.exchange_order_id.clone(), progress.filled_qty);
+        }
+        if progress.is_terminal {
+            self.settled_maker_fills.remove(&progress.exchange_order_id);
+        }
+    }
+
+    async fn binance_order_lifecycle(
+        &self,
+        req: &OrderRequest,
+        order_id: &str,
+        is_cancel: bool,
+    ) -> Result<MakerOrderProgress> {
+        let mut use_rest_delete = is_cancel;
+        if is_cancel
+            && self
+                .ws_trade
+                .try_cancel_order(req, order_id)
+                .await
+                .is_some_and(|r| r.is_ok())
+        {
+            use_rest_delete = false;
+        }
+        let creds = self.vault.get();
+        let api_key = creds.binance_key.as_deref().context("missing BINANCE_API_KEY")?;
+        let secret = creds.binance_secret.as_deref().context("missing BINANCE_API_SECRET")?;
+        let sys_cfg = self.config_mgr.get();
+        let cfg = &sys_cfg.exchanges.binance;
+        let (base_url, path) = match req.instrument {
+            InstrumentType::Spot => (&cfg.spot_rest_url, "/api/v3/order"),
+            InstrumentType::Perp => (&cfg.perp_rest_url, "/fapi/v1/order"),
+        };
+        let symbol = to_exchange_symbol(ExchangeId::Binance, &req.symbol, req.instrument);
+        let ts = Utc::now().timestamp_millis();
+        let query = format!(
+            "symbol={}&orderId={}&recvWindow=5000&timestamp={}",
+            symbol, order_id, ts
+        );
+        let sig = sign_binance_query(secret, &query);
+        let url = format!("{}{}?{}&signature={}", base_url, path, query, sig);
+        let builder = if use_rest_delete {
+            self.client.delete(&url)
+        } else {
+            self.client.get(&url)
+        };
+        let resp: Value = builder
+            .header("X-MBX-APIKEY", api_key)
+            .send()
+            .await?
+            .json()
+            .await?;
+        let filled = resp["executedQty"]
+            .as_str()
+            .and_then(|s| Decimal::from_str(s).ok())
+            .unwrap_or(Decimal::ZERO);
+        let avg_px = resp["avgPrice"]
+            .as_str()
+            .and_then(|s| Decimal::from_str(s).ok())
+            .filter(|p| *p > Decimal::ZERO)
+            .or(req.limit_price)
+            .unwrap_or(Decimal::ZERO);
+        let status = resp["status"].as_str().unwrap_or_default();
+        let is_terminal = is_cancel
+            || matches!(
+                status,
+                "FILLED" | "CANCELED" | "EXPIRED" | "REJECTED" | "EXPIRED_IN_MATCH"
+            );
+        Ok(MakerOrderProgress {
+            exchange_order_id: order_id.to_string(),
+            filled_qty: filled,
+            avg_fill_price: avg_px,
+            is_terminal,
+        })
+    }
+
+    async fn okx_order_lifecycle(
+        &self,
+        req: &OrderRequest,
+        order_id: &str,
+        is_cancel: bool,
+    ) -> Result<MakerOrderProgress> {
+        if is_cancel {
+            let _ = self.ws_trade.try_cancel_order(req, order_id).await;
+        }
+        if !is_cancel {
+            if let Some(cached) = self.ws_trade.cached_maker_progress(order_id) {
+                return Ok(cached);
+            }
+        }
+        let creds = self.vault.get();
+        let api_key = creds.okx_key.as_deref().context("missing OKX_API_KEY")?;
+        let secret = creds.okx_secret.as_deref().context("missing OKX_API_SECRET")?;
+        let passphrase = creds.okx_passphrase.as_deref().context("missing OKX_PASSPHRASE")?;
+        let sys_cfg = self.config_mgr.get();
+        let inst_id = to_exchange_symbol(ExchangeId::Okx, &req.symbol, req.instrument);
+        let iso_ts = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+
+        if is_cancel {
+            let cancel_path = "/api/v5/trade/cancel-order";
+            let body = json!({ "instId": inst_id, "ordId": order_id }).to_string();
+            let sig = sign_okx_request(secret, &iso_ts, "POST", cancel_path, &body);
+            let url = format!("{}{}", sys_cfg.exchanges.okx.spot_rest_url, cancel_path);
+            let _ = self
+                .client
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .header("OK-ACCESS-KEY", api_key)
+                .header("OK-ACCESS-SIGN", sig)
+                .header("OK-ACCESS-TIMESTAMP", &iso_ts)
+                .header("OK-ACCESS-PASSPHRASE", passphrase)
+                .body(body)
+                .send()
+                .await;
+        }
+
+        let query_path = format!("/api/v5/trade/order?instId={}&ordId={}", inst_id, order_id);
+        let iso_q = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        let sig_q = sign_okx_request(secret, &iso_q, "GET", &query_path, "");
+        let url_q = format!("{}{}", sys_cfg.exchanges.okx.spot_rest_url, query_path);
+        let resp: Value = self
+            .client
+            .get(&url_q)
+            .header("OK-ACCESS-KEY", api_key)
+            .header("OK-ACCESS-SIGN", sig_q)
+            .header("OK-ACCESS-TIMESTAMP", &iso_q)
+            .header("OK-ACCESS-PASSPHRASE", passphrase)
+            .send()
+            .await?
+            .json()
+            .await?;
+        let item = &resp["data"][0];
+        let raw_fill = item["accFillSz"]
+            .as_str()
+            .and_then(|s| Decimal::from_str(s).ok())
+            .unwrap_or(Decimal::ZERO);
+        let filled_qty = if req.instrument == InstrumentType::Perp {
+            (raw_fill * okx_swap_contract_multiplier(&req.symbol)).normalize()
+        } else {
+            raw_fill
+        };
+        let avg_px = item["avgPx"]
+            .as_str()
+            .and_then(|s| Decimal::from_str(s).ok())
+            .filter(|p| *p > Decimal::ZERO)
+            .or(req.limit_price)
+            .unwrap_or(Decimal::ZERO);
+        let state = item["state"].as_str().unwrap_or_default();
+        Ok(MakerOrderProgress {
+            exchange_order_id: order_id.to_string(),
+            filled_qty,
+            avg_fill_price: avg_px,
+            is_terminal: is_cancel || matches!(state, "filled" | "canceled" | "mmp_canceled"),
+        })
+    }
+
+    async fn bybit_order_lifecycle(
+        &self,
+        req: &OrderRequest,
+        order_id: &str,
+        is_cancel: bool,
+    ) -> Result<MakerOrderProgress> {
+        let creds = self.vault.get();
+        let api_key = creds.bybit_key.as_deref().context("missing BYBIT_API_KEY")?;
+        let secret = creds.bybit_secret.as_deref().context("missing BYBIT_API_SECRET")?;
+        let sys_cfg = self.config_mgr.get();
+        let base_url = sys_cfg.exchanges.bybit.spot_rest_url.trim_end_matches('/');
+        let category = match req.instrument {
+            InstrumentType::Spot => "spot",
+            InstrumentType::Perp => "linear",
+        };
+        let symbol = to_exchange_symbol(ExchangeId::Bybit, &req.symbol, req.instrument);
+        let recv_window = 5000u64;
+
+        if is_cancel && self.ws_trade.try_cancel_order(req, order_id).await.is_none() {
+            let ts_c = Utc::now().timestamp_millis();
+            let body_c = json!({
+                "category": category,
+                "symbol": symbol,
+                "orderId": order_id
+            })
+            .to_string();
+            let sig_c = sign_bybit_v5_request(secret, ts_c, api_key, recv_window, &body_c);
+            let _ = self
+                .client
+                .post(format!("{}/v5/order/cancel", base_url))
+                .header("Content-Type", "application/json")
+                .header("X-BAPI-API-KEY", api_key)
+                .header("X-BAPI-SIGN", sig_c)
+                .header("X-BAPI-TIMESTAMP", ts_c.to_string())
+                .header("X-BAPI-RECV-WINDOW", recv_window.to_string())
+                .body(body_c)
+                .send()
+                .await;
+        }
+
+        let ts_q = Utc::now().timestamp_millis();
+        let query = format!("category={}&symbol={}&orderId={}", category, symbol, order_id);
+        let sig_q = sign_bybit_v5_request(secret, ts_q, api_key, recv_window, &query);
+        let resp: Value = self
+            .client
+            .get(format!("{}/v5/order/realtime?{}", base_url, query))
+            .header("X-BAPI-API-KEY", api_key)
+            .header("X-BAPI-SIGN", sig_q)
+            .header("X-BAPI-TIMESTAMP", ts_q.to_string())
+            .header("X-BAPI-RECV-WINDOW", recv_window.to_string())
+            .send()
+            .await?
+            .json()
+            .await?;
+        let item = &resp["result"]["list"][0];
+        let filled = item["cumExecQty"]
+            .as_str()
+            .and_then(|s| Decimal::from_str(s).ok())
+            .unwrap_or(Decimal::ZERO);
+        let avg_px = item["avgPrice"]
+            .as_str()
+            .and_then(|s| Decimal::from_str(s).ok())
+            .filter(|p| *p > Decimal::ZERO)
+            .or(req.limit_price)
+            .unwrap_or(Decimal::ZERO);
+        let st = item["orderStatus"].as_str().unwrap_or_default();
+        let is_terminal = is_cancel
+            || item.is_null()
+            || matches!(st, "Filled" | "Cancelled" | "Rejected" | "Deactivated");
+        Ok(MakerOrderProgress {
+            exchange_order_id: order_id.to_string(),
+            filled_qty: filled,
+            avg_fill_price: avg_px,
+            is_terminal,
+        })
+    }
+
+    async fn astralx_order_lifecycle(
+        &self,
+        req: &OrderRequest,
+        order_id: &str,
+        is_cancel: bool,
+    ) -> Result<MakerOrderProgress> {
+        let creds = self.vault.get();
+        let api_key = creds.astralx_key.as_deref().context("missing ASTRALX_API_KEY")?;
+        let secret = creds
+            .astralx_secret
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(api_key);
+        let sys_cfg = self.config_mgr.get();
+        let cfg = &sys_cfg.exchanges.astralx;
+        let symbol = to_exchange_symbol(ExchangeId::Astralx, &req.symbol, req.instrument);
+        let ts = Utc::now().timestamp_millis();
+        let mut params = BTreeMap::new();
+        params.insert("symbol".to_string(), symbol);
+        params.insert("orderId".to_string(), order_id.to_string());
+        params.insert("recvWindow".to_string(), "5000".to_string());
+        params.insert("timestamp".to_string(), ts.to_string());
+        let (query, sig) = sign_astralx_query(&params, secret);
+
+        let (base_url, query_path, cancel_path) = match req.instrument {
+            InstrumentType::Spot => (
+                cfg.spot_rest_url.trim_end_matches('/'),
+                "/openapi/spot/order",
+                "/openapi/spot/order/cancel",
+            ),
+            InstrumentType::Perp => (
+                cfg.perp_rest_url.trim_end_matches('/'),
+                "/openapi/contract/order",
+                "/openapi/contract/cancelOrder",
+            ),
+        };
+        if is_cancel {
+            let _ = self
+                .client
+                .post(format!("{}{}?{}&signature={}", base_url, cancel_path, query, sig))
+                .header("APIKEY-HEADER", api_key)
+                .send()
+                .await;
+        }
+        let ts2 = Utc::now().timestamp_millis();
+        params.insert("timestamp".to_string(), ts2.to_string());
+        let (q2, s2) = sign_astralx_query(&params, secret);
+        let resp: Value = self
+            .client
+            .get(format!("{}{}?{}&signature={}", base_url, query_path, q2, s2))
+            .header("APIKEY-HEADER", api_key)
+            .send()
+            .await?
+            .json()
+            .await?;
+        let payload = resp.get("data").filter(|d| d.is_object()).unwrap_or(&resp);
+        let raw_qty = payload
+            .get("executedQty")
+            .or_else(|| payload.get("executeQty"))
+            .and_then(Value::as_str)
+            .and_then(|s| Decimal::from_str(s).ok())
+            .unwrap_or(Decimal::ZERO);
+        let filled_qty = if req.instrument == InstrumentType::Perp {
+            (raw_qty * astralx_perp_contract_multiplier(&req.symbol)).normalize()
+        } else {
+            raw_qty
+        };
+        let avg_px = payload
+            .get("avgPrice")
+            .or_else(|| payload.get("price"))
+            .and_then(Value::as_str)
+            .and_then(|s| Decimal::from_str(s).ok())
+            .filter(|p| *p > Decimal::ZERO)
+            .or(req.limit_price)
+            .unwrap_or(Decimal::ZERO);
+        let st = payload["status"].as_str().unwrap_or_default().to_uppercase();
+        Ok(MakerOrderProgress {
+            exchange_order_id: order_id.to_string(),
+            filled_qty,
+            avg_fill_price: avg_px,
+            is_terminal: is_cancel
+                || matches!(st.as_str(), "FILLED" | "CANCELED" | "CANCELLED" | "REJECTED"),
+        })
+    }
+
+    async fn hotcoin_order_lifecycle(
+        &self,
+        req: &OrderRequest,
+        order_id: &str,
+        is_cancel: bool,
+    ) -> Result<MakerOrderProgress> {
+        match req.instrument {
+            InstrumentType::Spot => {
+                self.hotcoin_spot_order_lifecycle(req, order_id, is_cancel)
+                    .await
+            }
+            InstrumentType::Perp => {
+                self.hotcoin_perp_order_lifecycle(req, order_id, is_cancel)
+                    .await
+            }
+        }
+    }
+
+    async fn hotcoin_spot_order_lifecycle(
+        &self,
+        req: &OrderRequest,
+        order_id: &str,
+        is_cancel: bool,
+    ) -> Result<MakerOrderProgress> {
+        let creds = self.vault.get();
+        let api_key = creds.hotcoin_key.as_deref().context("missing HOTCOIN_API_KEY")?;
+        let secret = creds.hotcoin_secret.as_deref().context("missing HOTCOIN_API_SECRET")?;
+        let sys_cfg = self.config_mgr.get();
+        let base_url = sys_cfg.exchanges.hotcoin.spot_rest_url.trim_end_matches('/');
+        let host = extract_host_from_base_url(base_url, "api.hotcoinfin.com");
+        if is_cancel {
+            let mut cp = BTreeMap::new();
+            cp.insert("AccessKeyId".to_string(), api_key.to_string());
+            cp.insert("SignatureMethod".to_string(), "HmacSHA256".to_string());
+            cp.insert("SignatureVersion".to_string(), "2".to_string());
+            cp.insert(
+                "Timestamp".to_string(),
+                Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            );
+            cp.insert("id".to_string(), order_id.to_string());
+            let (cq, cs) = sign_hotcoin_v2("POST", &host, "/v1/order/cancel", &cp, secret);
+            let _ = self
+                .client
+                .post(format!(
+                    "{}/v1/order/cancel?{}&Signature={}",
+                    base_url,
+                    cq,
+                    hotcoin_percent_encode(&cs)
+                ))
+                .send()
+                .await;
+        }
+        let mut qp = BTreeMap::new();
+        qp.insert("AccessKeyId".to_string(), api_key.to_string());
+        qp.insert("SignatureMethod".to_string(), "HmacSHA256".to_string());
+        qp.insert("SignatureVersion".to_string(), "2".to_string());
+        qp.insert(
+            "Timestamp".to_string(),
+            Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+        );
+        qp.insert("id".to_string(), order_id.to_string());
+        let (qq, qs) = sign_hotcoin_v2("GET", &host, "/v1/order/detailById", &qp, secret);
+        let resp: Value = self
+            .client
+            .get(format!(
+                "{}/v1/order/detailById?{}&Signature={}",
+                base_url,
+                qq,
+                hotcoin_percent_encode(&qs)
+            ))
+            .send()
+            .await?
+            .json()
+            .await?;
+        let d = &resp["data"];
+        let filled = d["filledAmount"]
+            .as_str()
+            .and_then(|s| Decimal::from_str(s).ok())
+            .or_else(|| d["filledAmount"].as_f64().and_then(Decimal::from_f64_retain))
+            .unwrap_or(Decimal::ZERO);
+        let avg_px = d["filledPrice"]
+            .as_str()
+            .and_then(|s| Decimal::from_str(s).ok())
+            .filter(|p| *p > Decimal::ZERO)
+            .or(req.limit_price)
+            .unwrap_or(Decimal::ZERO);
+        let st = d["status"].as_i64().unwrap_or(0);
+        Ok(MakerOrderProgress {
+            exchange_order_id: order_id.to_string(),
+            filled_qty: filled,
+            avg_fill_price: avg_px,
+            is_terminal: is_cancel || matches!(st, 3 | 5 | 6),
+        })
+    }
+
+    async fn hotcoin_perp_order_lifecycle(
+        &self,
+        req: &OrderRequest,
+        order_id: &str,
+        is_cancel: bool,
+    ) -> Result<MakerOrderProgress> {
+        let creds = self.vault.get();
+        let api_key = creds.hotcoin_key.as_deref().context("missing HOTCOIN_API_KEY")?;
+        let secret = creds.hotcoin_secret.as_deref().context("missing HOTCOIN_API_SECRET")?;
+        let sys_cfg = self.config_mgr.get();
+        let base_url = sys_cfg.exchanges.hotcoin.perp_rest_url.trim_end_matches('/');
+        let host = extract_host_from_base_url(base_url, "api-ct.hotcoin.fit");
+        let code = to_exchange_symbol(ExchangeId::Hotcoin, &req.symbol, InstrumentType::Perp);
+        let mult = astralx_perp_contract_multiplier(&req.symbol);
+        if is_cancel {
+            let c_path = format!("/api/v1/perpetual/products/{}/cancel-order", code);
+            let mut cp = BTreeMap::new();
+            cp.insert("AccessKeyId".to_string(), api_key.to_string());
+            cp.insert("SignatureMethod".to_string(), "HmacSHA256".to_string());
+            cp.insert("SignatureVersion".to_string(), "2".to_string());
+            cp.insert(
+                "Timestamp".to_string(),
+                Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            );
+            let (cq, cs) = sign_hotcoin_v2("POST", &host, &c_path, &cp, secret);
+            let _ = self
+                .client
+                .post(format!(
+                    "{}{}?{}&Signature={}",
+                    base_url,
+                    c_path,
+                    cq,
+                    hotcoin_percent_encode(&cs)
+                ))
+                .json(&json!({ "orderId": order_id }))
+                .send()
+                .await;
+        }
+        let q_path = format!("/api/v1/perpetual/products/{}/order/{}", code, order_id);
+        let mut qp = BTreeMap::new();
+        qp.insert("AccessKeyId".to_string(), api_key.to_string());
+        qp.insert("SignatureMethod".to_string(), "HmacSHA256".to_string());
+        qp.insert("SignatureVersion".to_string(), "2".to_string());
+        qp.insert(
+            "Timestamp".to_string(),
+            Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+        );
+        let (qq, qs) = sign_hotcoin_v2("GET", &host, &q_path, &qp, secret);
+        let resp: Value = self
+            .client
+            .get(format!(
+                "{}{}?{}&Signature={}",
+                base_url,
+                q_path,
+                qq,
+                hotcoin_percent_encode(&qs)
+            ))
+            .send()
+            .await?
+            .json()
+            .await?;
+        let d = resp.get("data").unwrap_or(&resp);
+        let exec_contracts = d
+            .get("filledAmount")
+            .or_else(|| d.get("dealAmount"))
+            .and_then(|v| {
+                v.as_str()
+                    .and_then(|s| Decimal::from_str(s).ok())
+                    .or_else(|| v.as_f64().and_then(Decimal::from_f64_retain))
+            })
+            .unwrap_or(Decimal::ZERO);
+        let avg_px = d
+            .get("avgPrice")
+            .or_else(|| d.get("price"))
+            .and_then(Value::as_str)
+            .and_then(|s| Decimal::from_str(s).ok())
+            .filter(|p| *p > Decimal::ZERO)
+            .or(req.limit_price)
+            .unwrap_or(Decimal::ZERO);
+        let st = d.get("status").and_then(Value::as_i64).unwrap_or(0);
+        Ok(MakerOrderProgress {
+            exchange_order_id: order_id.to_string(),
+            filled_qty: (exec_contracts * mult).normalize(),
+            avg_fill_price: avg_px,
+            is_terminal: is_cancel || matches!(st, 2 | -1 | 4),
+        })
+    }
 }
 
 #[async_trait]
@@ -1103,28 +1765,43 @@ impl ExchangeExecutor for LiveRestExecutor {
                 let effective_px = if avg_px > Decimal::ZERO {
                     avg_px
                 } else {
-                    self.store
-                        .get_book(req.exchange, &req.symbol, req.instrument)
-                        .and_then(|b| b.mid_price())
+                    req.limit_price
+                        .filter(|p| *p > Decimal::ZERO)
+                        .or_else(|| {
+                            self.store
+                                .get_book(req.exchange, &req.symbol, req.instrument)
+                                .and_then(|b| b.mid_price())
+                        })
                         .unwrap_or(Decimal::ZERO)
                 };
-                let fee_rate = sys_cfg
-                    .exchanges
-                    .taker_fee_rate(req.exchange, req.instrument);
+                let fee_rate = match req.order_type {
+                    OrderType::PostOnly => {
+                        sys_cfg.exchanges.maker_fee_rate(req.exchange, req.instrument)
+                    }
+                    OrderType::Market | OrderType::IocLimit => {
+                        sys_cfg.exchanges.taker_fee_rate(req.exchange, req.instrument)
+                    }
+                };
                 let notional_usd = self
                     .store
                     .quote_to_usd(&req.symbol, filled_qty * effective_px);
                 let fee_usd = (notional_usd * fee_rate).round_dp(6);
 
-                self.portfolio.apply_fill(
-                    req.exchange,
-                    &req.symbol,
-                    req.instrument,
-                    req.side,
-                    filled_qty,
-                    effective_px,
-                    fee_usd,
-                );
+                if req.order_type == OrderType::PostOnly {
+                    self.settled_maker_fills
+                        .insert(order_id.clone(), filled_qty);
+                }
+                if filled_qty > Decimal::ZERO {
+                    self.portfolio.apply_fill(
+                        req.exchange,
+                        &req.symbol,
+                        req.instrument,
+                        req.side,
+                        filled_qty,
+                        effective_px,
+                        fee_usd,
+                    );
+                }
 
                 LegExecutionResult {
                     leg_index,
@@ -1160,5 +1837,63 @@ impl ExchangeExecutor for LiveRestExecutor {
                 latency_us: start.elapsed().as_micros() as u64,
             },
         }
+    }
+
+    async fn query_maker_order(
+        &self,
+        req: &OrderRequest,
+        exchange_order_id: &str,
+    ) -> Option<MakerOrderProgress> {
+        let res = match req.exchange {
+            ExchangeId::Binance => {
+                self.binance_order_lifecycle(req, exchange_order_id, false)
+                    .await
+            }
+            ExchangeId::Okx => self.okx_order_lifecycle(req, exchange_order_id, false).await,
+            ExchangeId::Bybit => {
+                self.bybit_order_lifecycle(req, exchange_order_id, false)
+                    .await
+            }
+            ExchangeId::Astralx => {
+                self.astralx_order_lifecycle(req, exchange_order_id, false)
+                    .await
+            }
+            ExchangeId::Hotcoin => {
+                self.hotcoin_order_lifecycle(req, exchange_order_id, false)
+                    .await
+            }
+        };
+        let progress = res.ok()?;
+        self.sync_incremental_maker_fill(req, &progress);
+        Some(progress)
+    }
+
+    async fn cancel_maker_order(
+        &self,
+        req: &OrderRequest,
+        exchange_order_id: &str,
+    ) -> Option<MakerOrderProgress> {
+        let res = match req.exchange {
+            ExchangeId::Binance => {
+                self.binance_order_lifecycle(req, exchange_order_id, true)
+                    .await
+            }
+            ExchangeId::Okx => self.okx_order_lifecycle(req, exchange_order_id, true).await,
+            ExchangeId::Bybit => {
+                self.bybit_order_lifecycle(req, exchange_order_id, true)
+                    .await
+            }
+            ExchangeId::Astralx => {
+                self.astralx_order_lifecycle(req, exchange_order_id, true)
+                    .await
+            }
+            ExchangeId::Hotcoin => {
+                self.hotcoin_order_lifecycle(req, exchange_order_id, true)
+                    .await
+            }
+        };
+        let progress = res.ok()?;
+        self.sync_incremental_maker_fill(req, &progress);
+        Some(progress)
     }
 }

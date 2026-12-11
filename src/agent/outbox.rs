@@ -15,8 +15,6 @@ use crate::types::{ArbitrageOpportunity, ExecutionReport, Side, StrategyKind};
 const DECAY_PROBE_FIRST_MS: u64 = 50;
 const DECAY_PROBE_SECOND_DELTA_MS: u64 = 100;
 const BPS_SCALE: Decimal = dec!(10000);
-const SINGLE_VENUE_FUNDING_CYCLES_24H: Decimal = dec!(3);
-const CROSS_PERP_HOLDING_CYCLES_48H: Decimal = dec!(6);
 const MAKER_ANCHOR_LEAD_FLOOR: Decimal = dec!(0.9992);
 const MAX_MAKER_BOOK_SPREAD_BPS: Decimal = dec!(22.0);
 const EXPIRED_MAKER_SIGNAL_PENALTY_BPS: Decimal = dec!(-5.0);
@@ -250,9 +248,13 @@ fn measure_cross_funding_net_bps(
     if long_ask <= Decimal::ZERO {
         return None;
     }
-    let diff_8h_bps = short_tick.funding_rate_bps() - long_tick.funding_rate_bps();
+    let long_hrs = store.funding_interval_hours(long_leg.exchange, &long_leg.symbol);
+    let short_hrs = store.funding_interval_hours(short_leg.exchange, &short_leg.symbol);
+    let short_48h_bps =
+        short_tick.funding_rate_bps() * (Decimal::from(48) / Decimal::from(short_hrs));
+    let long_48h_bps = long_tick.funding_rate_bps() * (Decimal::from(48) / Decimal::from(long_hrs));
     let entry_spread_bps = ((short_bid - long_ask) / long_ask) * BPS_SCALE;
-    Some(diff_8h_bps * CROSS_PERP_HOLDING_CYCLES_48H + entry_spread_bps - opp.estimated_fees_bps)
+    Some((short_48h_bps - long_48h_bps) + entry_spread_bps - opp.estimated_fees_bps)
 }
 
 fn measure_single_funding_net_bps(
@@ -273,38 +275,54 @@ fn measure_single_funding_net_bps(
     if buy_ask <= Decimal::ZERO {
         return None;
     }
+    let hours = store.funding_interval_hours(sell_leg.exchange, &sell_leg.symbol);
+    let cycles_24h = Decimal::from(24) / Decimal::from(hours);
     let basis_bps = ((sell_bid - buy_ask) / buy_ask) * BPS_SCALE;
-    Some(
-        tick.funding_rate_bps() * SINGLE_VENUE_FUNDING_CYCLES_24H + basis_bps
-            - opp.estimated_fees_bps,
-    )
+    Some(tick.funding_rate_bps() * cycles_24h + basis_bps - opp.estimated_fees_bps)
 }
 
-fn measure_maker_taker_net_bps(store: &MarketStore, opp: &ArbitrageOpportunity) -> Option<Decimal> {
-    let maker_leg = opp.legs.iter().find(|l| l.side == Side::Buy)?;
-    let anchor_leg = opp.legs.iter().find(|l| l.side == Side::Sell)?;
+pub fn measure_maker_taker_net_bps(
+    store: &MarketStore,
+    opp: &ArbitrageOpportunity,
+) -> Option<Decimal> {
+    let maker_leg = opp.legs.first()?;
+    let anchor_leg = opp.legs.get(1)?;
     let maker_book = store.get_book(maker_leg.exchange, &maker_leg.symbol, maker_leg.instrument)?;
     let maker_bid = maker_book.best_bid()?.price;
     let maker_ask = maker_book.best_ask()?.price;
     let maker_spread = maker_book.spread_bps()?;
-    let anchor_bid = store
-        .get_book(
-            anchor_leg.exchange,
-            &anchor_leg.symbol,
-            anchor_leg.instrument,
-        )?
-        .best_bid()?
-        .price;
-    if maker_bid <= Decimal::ZERO {
+    let anchor_book = store.get_book(
+        anchor_leg.exchange,
+        &anchor_leg.symbol,
+        anchor_leg.instrument,
+    )?;
+    if maker_bid <= Decimal::ZERO || maker_ask <= Decimal::ZERO {
         return None;
     }
     let is_spread_wide = maker_spread < Decimal::ZERO || maker_spread > MAX_MAKER_BOOK_SPREAD_BPS;
-    let is_lead_lost = anchor_bid < maker_ask * MAKER_ANCHOR_LEAD_FLOOR;
-    if is_spread_wide || is_lead_lost {
-        return Some(EXPIRED_MAKER_SIGNAL_PENALTY_BPS);
+    match maker_leg.side {
+        Side::Buy => {
+            let anchor_bid = anchor_book.best_bid()?.price;
+            let is_lead_lost = anchor_bid < maker_ask * MAKER_ANCHOR_LEAD_FLOOR;
+            if is_spread_wide || is_lead_lost {
+                return Some(EXPIRED_MAKER_SIGNAL_PENALTY_BPS);
+            }
+            let gross_bps = ((anchor_bid - maker_bid) / maker_bid) * BPS_SCALE;
+            Some(gross_bps - opp.estimated_fees_bps)
+        }
+        Side::Sell => {
+            let anchor_ask = anchor_book.best_ask()?.price;
+            if anchor_ask <= Decimal::ZERO {
+                return None;
+            }
+            let is_lead_lost = anchor_ask * MAKER_ANCHOR_LEAD_FLOOR > maker_bid;
+            if is_spread_wide || is_lead_lost {
+                return Some(EXPIRED_MAKER_SIGNAL_PENALTY_BPS);
+            }
+            let gross_bps = ((maker_ask - anchor_ask) / anchor_ask) * BPS_SCALE;
+            Some(gross_bps - opp.estimated_fees_bps)
+        }
     }
-    let gross_bps = ((anchor_bid - maker_bid) / maker_bid) * BPS_SCALE;
-    Some(gross_bps - opp.estimated_fees_bps)
 }
 
 fn measure_basis_mr_net_bps(store: &MarketStore, opp: &ArbitrageOpportunity) -> Option<Decimal> {

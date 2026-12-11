@@ -1001,3 +1001,466 @@ fn test_worker_quant_strategies_and_snappy_parquet_feature_alignment() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_asymmetric_book_staleness_and_toxic_anchor_jump_shield() {
+    use cex_arbitrage_worker::market::store::{BboUpdate, MarketStore};
+    use cex_arbitrage_worker::strategy::spatial::SpatialArbitrageStrategy;
+    use cex_arbitrage_worker::types::Side;
+
+    let store = MarketStore::new();
+    let cfg = SystemConfig::paper_sandbox_default();
+    let now = 1_760_000_000_000i64;
+
+    // 1. LiveWs asymmetric clock: Tier-2 Hotcoin resting book at 2,800ms (with fresh WS heartbeat) is valid,
+    //    whereas Tier-1 Binance BTC/USDT book stalled for 700ms (>450ms) MUST be rejected as ghost liquidity!
+    let mut hc_live = make_book(
+        ExchangeId::Hotcoin,
+        "BTC/USDT",
+        InstrumentType::Perp,
+        vec![(dec!(94950), dec!(5))],
+        vec![(dec!(94960), dec!(5))],
+        now - 2_800,
+    );
+    hc_live.source = FeedSource::LiveWs;
+    store.update_book(hc_live);
+    store.record_ws_heartbeat(ExchangeId::Hotcoin, InstrumentType::Perp, now - 200);
+
+    let mut bn_stale = make_book(
+        ExchangeId::Binance,
+        "BTC/USDT",
+        InstrumentType::Perp,
+        vec![(dec!(95200), dec!(5))],
+        vec![(dec!(95210), dec!(5))],
+        now - 700,
+    );
+    bn_stale.source = FeedSource::LiveWs;
+    store.update_book(bn_stale);
+
+    let stale_opps = SpatialArbitrageStrategy::evaluate_with_config(
+        &cfg.strategies.spatial,
+        &store,
+        &cfg.exchanges,
+        None,
+        now,
+    );
+    assert!(
+        stale_opps.is_empty(),
+        "Stalled 700ms Binance BTC/USDT LiveWs book must never trigger ghost arbitrage"
+    );
+
+    // Refresh Binance to now -> signal appears; then inject -10 bps waterfall drop in 120ms -> toxic shield blocks!
+    store.update_bbo(BboUpdate {
+        exchange: ExchangeId::Binance,
+        symbol: "BTC/USDT",
+        instrument: InstrumentType::Perp,
+        best_bid: PriceLevel::new(dec!(95200), dec!(8)),
+        best_ask: PriceLevel::new(dec!(95210), dec!(8)),
+        timestamp_ms: now,
+        sequence: 10,
+    });
+    let clean_opps = SpatialArbitrageStrategy::evaluate_with_config(
+        &cfg.strategies.spatial,
+        &store,
+        &cfg.exchanges,
+        None,
+        now + 20,
+    );
+    assert!(!clean_opps.is_empty());
+
+    // 120ms later Binance dumps -10.5 bps (95205 -> 95105) with heavy ask pressure
+    store.update_bbo(BboUpdate {
+        exchange: ExchangeId::Binance,
+        symbol: "BTC/USDT",
+        instrument: InstrumentType::Perp,
+        best_bid: PriceLevel::new(dec!(95100), dec!(1)),
+        best_ask: PriceLevel::new(dec!(95110), dec!(12)),
+        timestamp_ms: now + 120,
+        sequence: 11,
+    });
+    assert!(store
+        .detect_adverse_toxic_jump(ExchangeId::Binance, "BTC/USDT", Side::Sell, now + 130)
+        .is_some());
+    let blocked_opps = SpatialArbitrageStrategy::evaluate_with_config(
+        &cfg.strategies.spatial,
+        &store,
+        &cfg.exchanges,
+        None,
+        now + 130,
+    );
+    assert!(
+        blocked_opps
+            .iter()
+            .all(|o| !o.route_key.contains(":hotcoin:binance")),
+        "Toxic waterfall on Binance must block buying follower & selling Binance"
+    );
+}
+
+#[tokio::test]
+async fn test_maker_first_post_only_cancel_on_anchor_move_and_partial_fill_hedge() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use cex_arbitrage_worker::execution::coordinator::ExecutionCoordinator;
+    use cex_arbitrage_worker::execution::ws_trade::{
+        build_binance_ws_order_frame, build_bybit_ws_order_frame, build_okx_ws_order_frame,
+    };
+    use cex_arbitrage_worker::execution::ExchangeExecutor;
+    use cex_arbitrage_worker::market::store::MarketStore;
+    use cex_arbitrage_worker::risk::RiskEngine;
+    use cex_arbitrage_worker::strategy::spatial::SpatialArbitrageStrategy;
+    use cex_arbitrage_worker::types::{
+        ArbitrageOpportunity, ExecutionStatus, LegExecutionResult, MakerOrderProgress,
+        OrderRequest, OrderType, PlannedLeg, Side, StrategyKind,
+    };
+    use uuid::Uuid;
+
+    // 1. Verify WS Post-Only & IOC frame encoding across Binance, OKX, Bybit
+    let po_perp = OrderRequest {
+        client_order_id: "mkr-001".to_string(),
+        exchange: ExchangeId::Binance,
+        symbol: "ARB/USDT".to_string(),
+        instrument: InstrumentType::Perp,
+        side: Side::Buy,
+        order_type: OrderType::PostOnly,
+        quantity: dec!(200),
+        limit_price: Some(dec!(1.0000)),
+        is_rollback: false,
+    };
+    let bn_gtx = build_binance_ws_order_frame("r1", &po_perp, "k", "s", 1760000000000);
+    assert_eq!(bn_gtx["params"]["type"], "LIMIT");
+    assert_eq!(bn_gtx["params"]["timeInForce"], "GTX");
+
+    let mut okx_po = po_perp.clone();
+    okx_po.exchange = ExchangeId::Okx;
+    let okx_f = build_okx_ws_order_frame("r2", &okx_po);
+    assert_eq!(okx_f["args"][0]["ordType"], "post_only");
+
+    let mut byb_po = po_perp.clone();
+    byb_po.exchange = ExchangeId::Bybit;
+    let byb_f = build_bybit_ws_order_frame("r3", &byb_po, 1760000000000);
+    assert_eq!(byb_f["args"][0]["orderType"], "Limit");
+    assert_eq!(byb_f["args"][0]["timeInForce"], "PostOnly");
+
+    // 2. Verify bidirectional Sell Post-Only Maker -> Buy Anchor Perp detection
+    let mut cfg = SystemConfig::paper_sandbox_default();
+    cfg.strategies.spatial.symbols = vec!["ARB/USDT".to_string()];
+    cfg.strategies.spatial.min_net_spread_bps = dec!(1.8);
+    let store = MarketStore::new();
+    let now = Utc::now().timestamp_millis();
+    store.update_book(make_book(
+        ExchangeId::Binance,
+        "ARB/USDT",
+        InstrumentType::Perp,
+        vec![(dec!(0.9982), dec!(5000))],
+        vec![(dec!(0.9984), dec!(5000))],
+        now,
+    ));
+    store.update_book(make_book(
+        ExchangeId::Hotcoin,
+        "ARB/USDT",
+        InstrumentType::Perp,
+        vec![(dec!(0.9999), dec!(5000))],
+        vec![(dec!(1.0001), dec!(5000))],
+        now,
+    ));
+    let opps = SpatialArbitrageStrategy::evaluate_with_config(
+        &cfg.strategies.spatial,
+        &store,
+        &cfg.exchanges,
+        None,
+        now,
+    );
+    assert!(
+        opps.iter()
+            .any(|o| o.route_key == "maker_taker:ARB/USDT:sell-hotcoin:buy-binance"),
+        "Overpriced lagging follower ask must generate Sell Post-Only Maker -> Buy Anchor Perp signal"
+    );
+
+    // 3. Mock resting executor: Scenario A (anchor crashes before fill -> cancels cleanly with 0 hedge & 0 fee);
+    //    Scenario B (partial fill 40 ARB before cancel -> hedges exact 40 ARB on Binance!)
+    struct RestingMakerMock {
+        partial_fill_on_cancel: Decimal,
+        cancel_calls: AtomicUsize,
+        hedge_calls: AtomicUsize,
+        last_hedge_qty: parking_lot::Mutex<Decimal>,
+    }
+
+    #[async_trait]
+    impl ExchangeExecutor for RestingMakerMock {
+        async fn execute_order(&self, leg_index: usize, req: OrderRequest) -> LegExecutionResult {
+            if leg_index == 0 {
+                assert_eq!(req.order_type, OrderType::PostOnly);
+                return LegExecutionResult {
+                    leg_index: 0,
+                    exchange: req.exchange,
+                    symbol: req.symbol,
+                    instrument: req.instrument,
+                    side: req.side,
+                    requested_qty: req.quantity,
+                    filled_qty: Decimal::ZERO,
+                    avg_fill_price: req.limit_price.unwrap_or(dec!(1)),
+                    fee_usd: Decimal::ZERO,
+                    success: true,
+                    is_rollback: false,
+                    exchange_order_id: Some("rest-ord-1".to_string()),
+                    error: None,
+                    latency_us: 120,
+                };
+            }
+            self.hedge_calls.fetch_add(1, Ordering::SeqCst);
+            *self.last_hedge_qty.lock() = req.quantity;
+            LegExecutionResult {
+                leg_index: 1,
+                exchange: req.exchange,
+                symbol: req.symbol,
+                instrument: req.instrument,
+                side: req.side,
+                requested_qty: req.quantity,
+                filled_qty: req.quantity,
+                avg_fill_price: dec!(1.0016),
+                fee_usd: dec!(0.02),
+                success: true,
+                is_rollback: false,
+                exchange_order_id: Some("bn-hedge-1".to_string()),
+                error: None,
+                latency_us: 90,
+            }
+        }
+
+        async fn cancel_maker_order(
+            &self,
+            req: &OrderRequest,
+            exchange_order_id: &str,
+        ) -> Option<MakerOrderProgress> {
+            self.cancel_calls.fetch_add(1, Ordering::SeqCst);
+            Some(MakerOrderProgress {
+                exchange_order_id: exchange_order_id.to_string(),
+                filled_qty: self.partial_fill_on_cancel,
+                avg_fill_price: req.limit_price.unwrap_or(dec!(1.0)),
+                is_terminal: true,
+            })
+        }
+    }
+
+    let opp = ArbitrageOpportunity {
+        id: Uuid::new_v4(),
+        strategy: StrategyKind::Spatial,
+        route_key: "maker_taker:ARB/USDT:hotcoin:binance".to_string(),
+        summary: "Test Maker-First".to_string(),
+        gross_edge_bps: dec!(16.0),
+        estimated_fees_bps: dec!(8.8),
+        net_edge_bps: dec!(7.2),
+        notional_usd: dec!(100),
+        expected_profit_usd: dec!(0.072),
+        annualized_yield_pct: None,
+        legs: vec![
+            PlannedLeg {
+                leg_index: 0,
+                exchange: ExchangeId::Hotcoin,
+                symbol: "ARB/USDT".to_string(),
+                instrument: InstrumentType::Perp,
+                side: Side::Buy,
+                expected_price: dec!(1.0000),
+                quantity: dec!(100),
+            },
+            PlannedLeg {
+                leg_index: 1,
+                exchange: ExchangeId::Binance,
+                symbol: "ARB/USDT".to_string(),
+                instrument: InstrumentType::Perp,
+                side: Side::Sell,
+                expected_price: dec!(1.0016),
+                quantity: dec!(100),
+            },
+        ],
+        detected_at_ms: now,
+    };
+
+    // Anchor already moved down to 0.9990 -> immediate cancel, 0 fill, 0 hedge!
+    store.update_book(make_book(
+        ExchangeId::Binance,
+        "ARB/USDT",
+        InstrumentType::Perp,
+        vec![(dec!(0.9990), dec!(5000))],
+        vec![(dec!(0.9992), dec!(5000))],
+        now + 5,
+    ));
+    let mock_zero = Arc::new(RestingMakerMock {
+        partial_fill_on_cancel: Decimal::ZERO,
+        cancel_calls: AtomicUsize::new(0),
+        hedge_calls: AtomicUsize::new(0),
+        last_hedge_qty: parking_lot::Mutex::new(Decimal::ZERO),
+    });
+    let risk = RiskEngine::new(cfg.risk.clone(), cfg.execution_mode);
+    let coord_zero = ExecutionCoordinator::new(
+        mock_zero.clone(),
+        risk.clone(),
+        store.clone(),
+        cfg.exchanges.clone(),
+    );
+    let rep_zero = coord_zero.execute_opportunity(&opp).await;
+    assert_eq!(rep_zero.status, ExecutionStatus::RejectedByRisk);
+    assert_eq!(mock_zero.cancel_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(mock_zero.hedge_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(rep_zero.total_fees_usd, Decimal::ZERO);
+
+    // Partial fill (40 ARB) discovered upon cancel -> hedges EXACT 40 ARB on Binance!
+    let mock_partial = Arc::new(RestingMakerMock {
+        partial_fill_on_cancel: dec!(40),
+        cancel_calls: AtomicUsize::new(0),
+        hedge_calls: AtomicUsize::new(0),
+        last_hedge_qty: parking_lot::Mutex::new(Decimal::ZERO),
+    });
+    let coord_partial =
+        ExecutionCoordinator::new(mock_partial.clone(), risk, store, cfg.exchanges.clone());
+    let rep_partial = coord_partial.execute_opportunity(&opp).await;
+    assert_eq!(rep_partial.status, ExecutionStatus::Filled);
+    assert_eq!(mock_partial.cancel_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(mock_partial.hedge_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(*mock_partial.last_hedge_qty.lock(), dec!(40));
+}
+
+#[tokio::test]
+async fn test_dynamic_1h_cross_perp_funding_basis_mr_exit_and_wallet_gate() {
+    use std::sync::Arc;
+
+    use cex_arbitrage_worker::strategy::funding::FundingRateStrategy;
+    use cex_arbitrage_worker::types::{AssetWalletStatus, FundingRateTick};
+
+    let node = WorkerExecutionNode::from_system_config(SystemConfig::paper_sandbox_default());
+    let now = Utc::now().timestamp_millis();
+
+    // 1. Dynamic 1h funding on Binance (+4 bps/1h = 96 bps/day = 350.4% APR) vs 8h Bybit (+1 bps/8h = 3 bps/day = 10.95% APR)
+    node.store
+        .set_funding_interval_hours(ExchangeId::Binance, "SOL/USDT", 1);
+    node.store
+        .set_funding_interval_hours(ExchangeId::Bybit, "SOL/USDT", 8);
+    for ex in [ExchangeId::Binance, ExchangeId::Bybit] {
+        node.store.update_book(make_book(
+            ex,
+            "SOL/USDT",
+            InstrumentType::Perp,
+            vec![(dec!(150.00), dec!(100))],
+            vec![(dec!(150.03), dec!(100))],
+            now,
+        ));
+    }
+    node.store.update_funding(FundingRateTick {
+        exchange: ExchangeId::Binance,
+        symbol: "SOL/USDT".to_string(),
+        funding_rate: dec!(0.0004),
+        mark_price: dec!(150.01),
+        index_price: dec!(150.00),
+        next_funding_time_ms: now + 1_800_000,
+        timestamp_ms: now,
+        source: FeedSource::Simulated,
+    });
+    node.store.update_funding(FundingRateTick {
+        exchange: ExchangeId::Bybit,
+        symbol: "SOL/USDT".to_string(),
+        funding_rate: dec!(0.0001),
+        mark_price: dec!(150.01),
+        index_price: dec!(150.00),
+        next_funding_time_ms: now + 14_400_000,
+        timestamp_ms: now,
+        source: FeedSource::Simulated,
+    });
+
+    let cfg = node.config_mgr.get();
+    let f_opps = FundingRateStrategy::evaluate_for_symbols(
+        &cfg.strategies.funding,
+        &["SOL/USDT".to_string()],
+        &node.store,
+        &cfg.exchanges,
+        now,
+    );
+    let cross_1h = f_opps
+        .iter()
+        .find(|o| o.route_key == "cross_funding:SOL/USDT:bybit:binance")
+        .expect("1h Binance vs 8h Bybit cross-perp carry must trigger");
+    assert!(
+        cross_1h.annualized_yield_pct.unwrap() > dec!(300.0),
+        "1h 4bps vs 8h 1bps must yield >300% APR, got {:?}",
+        cross_1h.annualized_yield_pct
+    );
+
+    // Execute Cross-Perp entry -> recorded in PositionManager -> simulate -25% crash triggering Long-Leg <15% Liq Shield!
+    let rep = node.coordinator.execute_opportunity(cross_1h).await;
+    node.position_mgr
+        .record_hedged_opportunity_entry(cross_1h, &rep, &node.store);
+    assert_eq!(node.position_mgr.open_count(), 1);
+
+    for ex in [ExchangeId::Binance, ExchangeId::Bybit] {
+        node.store.update_book(make_book(
+            ex,
+            "SOL/USDT",
+            InstrumentType::Perp,
+            vec![(dec!(112.00), dec!(100))],
+            vec![(dec!(112.05), dec!(100))],
+            now + 5_000,
+        ));
+    }
+    let to_close = node.position_mgr.mark_to_market(&node.store, dec!(5.0));
+    assert_eq!(
+        to_close.len(),
+        1,
+        "Long Perp leg approaching liquidation (<15% dist) must trigger dual-leg protective exit"
+    );
+    let closed = node
+        .position_mgr
+        .close_position(
+            to_close[0],
+            Arc::new(node.paper_executor.clone()),
+            "Long Perp Margin Shield",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        closed.status,
+        cex_arbitrage_worker::positions::PositionStatus::Closed
+    );
+
+    // 2. Verify RiskEngine wallet gate blocks Spot spatial arb when Hotcoin ARB wallet is suspended
+    node.catalog.apply_wallet_overrides(&[AssetWalletStatus {
+        exchange: ExchangeId::Hotcoin,
+        asset: "ARB".to_string(),
+        deposit_enabled: false,
+        withdraw_enabled: false,
+        open_chains: Vec::new(),
+    }]);
+    node.store.update_book(make_book(
+        ExchangeId::Hotcoin,
+        "ARB/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(0.9800), dec!(5000))],
+        vec![(dec!(0.9810), dec!(5000))],
+        now,
+    ));
+    node.store.update_book(make_book(
+        ExchangeId::Binance,
+        "ARB/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(0.9900), dec!(5000))],
+        vec![(dec!(0.9910), dec!(5000))],
+        now,
+    ));
+    let spot_opps = cex_arbitrage_worker::strategy::spatial::SpatialArbitrageStrategy::evaluate_for_symbols(
+        &cfg,
+        &["ARB/USDT".to_string()],
+        &node.store,
+        None,
+        now,
+    );
+    let frozen_spot = spot_opps
+        .iter()
+        .find(|o| o.route_key == "spatial:ARB/USDT:hotcoin:binance")
+        .unwrap();
+    assert!(
+        node.risk_engine
+            .validate_opportunity(frozen_spot, &node.store, &node.portfolio, now)
+            .is_err(),
+        "RiskEngine wired with InstrumentCatalog must block Spot arbitrage on suspended wallet coin"
+    );
+}

@@ -14,8 +14,6 @@ use crate::types::{
     Side, StrategyKind,
 };
 
-/// 策略允许的最大盘口陈旧毫秒数。
-const MAX_STRATEGY_BOOK_STALENESS_MS: i64 = 12_000;
 /// 主流交易所稳定币直兑交易对（如 `USDC/USDT`）保守估算吃单费率（bps）。
 const TIER1_STABLE_PAIR_FEE_BPS: Decimal = dec!(1.0);
 /// Binance 零手续费稳定币促销币对（如 `FDUSD/USDT`）吃单费率（bps）。
@@ -142,21 +140,15 @@ impl<'a> CycleEvalContext<'a> {
         std::sync::Arc<OrderBookSnapshot>,
         std::sync::Arc<OrderBookSnapshot>,
     )> {
-        let b1 = self
-            .store
-            .get_book(ex, &cycle.leg1_symbol, InstrumentType::Spot)?;
-        let b2 = self
-            .store
-            .get_book(ex, &cycle.leg2_symbol, InstrumentType::Spot)?;
-        let b3 = self
-            .store
-            .get_book(ex, &cycle.leg3_symbol, InstrumentType::Spot)?;
-        if self.now_ms.saturating_sub(b1.timestamp_ms) > MAX_STRATEGY_BOOK_STALENESS_MS
-            || self.now_ms.saturating_sub(b2.timestamp_ms) > MAX_STRATEGY_BOOK_STALENESS_MS
-            || self.now_ms.saturating_sub(b3.timestamp_ms) > MAX_STRATEGY_BOOK_STALENESS_MS
-        {
-            return None;
-        }
+        let b1 =
+            self.store
+                .get_fresh_strategy_book(ex, &cycle.leg1_symbol, InstrumentType::Spot, self.now_ms, false)?;
+        let b2 =
+            self.store
+                .get_fresh_strategy_book(ex, &cycle.leg2_symbol, InstrumentType::Spot, self.now_ms, false)?;
+        let b3 =
+            self.store
+                .get_fresh_strategy_book(ex, &cycle.leg3_symbol, InstrumentType::Spot, self.now_ms, false)?;
         Some((b1, b2, b3))
     }
 

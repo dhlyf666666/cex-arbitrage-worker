@@ -174,7 +174,8 @@ impl WorkerExecutionNode {
         let enabled_ex = cfg.exchanges.enabled_exchanges();
         let portfolio = AccountPortfolio::new_paper(&cfg.paper, &enabled_ex);
         let catalog = InstrumentCatalog::new();
-        let risk_engine = RiskEngine::new_with_manager(config_mgr.clone());
+        let risk_engine =
+            RiskEngine::new_with_manager_and_catalog(config_mgr.clone(), Some(catalog.clone()));
         let strategy_engine = StrategyEngine::new(config_mgr.clone());
 
         let paper_executor =
@@ -232,7 +233,7 @@ impl WorkerExecutionNode {
         let feature_collector = QuantFeatureCollector::from_env();
         quant_engine.bind_auto_trainer(feature_collector.auto_trainer().clone());
 
-        Self {
+        let node = Self {
             config_mgr,
             credential_vault,
             store,
@@ -262,6 +263,22 @@ impl WorkerExecutionNode {
             realized_pnl_usd: Arc::new(RwLock::new(Decimal::ZERO)),
             signal_dedup: Arc::new(Mutex::new(HashMap::new())),
             shard_handles: Arc::new(Mutex::new(Vec::new())),
+        };
+        node.sync_catalog_funding_intervals_to_store();
+        node
+    }
+
+    /// 将合约目录同步到的真实资金费率结算周期（1h / 2h / 4h / 8h）镜像写入 `MarketStore`，供费率扫描与盯市实时折算。
+    pub fn sync_catalog_funding_intervals_to_store(&self) {
+        for sp in self.catalog.list_specs() {
+            if sp.instrument == crate::types::InstrumentType::Perp && sp.funding_interval_hours > 0
+            {
+                self.store.set_funding_interval_hours(
+                    sp.exchange,
+                    &sp.symbol,
+                    sp.funding_interval_hours,
+                );
+            }
         }
     }
 
@@ -492,15 +509,13 @@ impl WorkerExecutionNode {
                 }
             }
 
-            if opp.strategy == StrategyKind::FundingRate {
-                if let Some(leg0) = opp.legs.first() {
-                    if self
-                        .position_mgr
-                        .has_open_position(leg0.exchange, &leg0.symbol)
-                    {
-                        continue;
-                    }
-                }
+            let is_lifecycle_pos = opp.strategy == StrategyKind::FundingRate
+                || opp.route_key.starts_with("basis_mr:");
+            if is_lifecycle_pos && self.position_mgr.has_open_opportunity_position(&opp) {
+                continue;
+            }
+            if self.quant_engine.is_adverse_for_arbitrage(&opp, now_ms) {
+                continue;
             }
             if self
                 .risk_engine
@@ -515,9 +530,9 @@ impl WorkerExecutionNode {
                 ExecutionStatus::Filled => {
                     self.fills_total.fetch_add(1, Ordering::Relaxed);
                     *self.realized_pnl_usd.write() += report.realized_pnl_usd;
-                    if report.strategy == StrategyKind::FundingRate {
-                        let apr = opp.annualized_yield_pct.unwrap_or_default();
-                        self.position_mgr.record_funding_entry(&report, apr);
+                    if is_lifecycle_pos {
+                        self.position_mgr
+                            .record_hedged_opportunity_entry(&opp, &report, &self.store);
                     }
                 }
                 ExecutionStatus::RolledBack => {
@@ -526,8 +541,10 @@ impl WorkerExecutionNode {
                 }
                 _ => {}
             }
-            self.oms.record_execution_attribution(&report);
-            self.outbox.enqueue_execution(report);
+            if report.status != ExecutionStatus::RejectedByRisk {
+                self.oms.record_execution_attribution(&report);
+                self.outbox.enqueue_execution(report);
+            }
         }
     }
 
@@ -581,10 +598,37 @@ impl WorkerExecutionNode {
                     }
                     _ = pulse_interval.tick() => {
                         pulse_ticks += 1;
-                        let _ = node.position_mgr.mark_to_market(
+                        let auto_exit_ids = node.position_mgr.mark_to_market(
                             &node.store,
                             node.config_mgr.get().strategies.funding.auto_exit_annualized_yield_pct,
                         );
+                        if !auto_exit_ids.is_empty() && !node.is_paused() {
+                            let dyn_exec: Arc<dyn crate::execution::ExchangeExecutor> =
+                                Arc::new(DynamicModeExecutor::new(
+                                    node.config_mgr.clone(),
+                                    node.paper_executor.clone(),
+                                    node.live_executor.clone(),
+                                ));
+                            for pos_id in auto_exit_ids {
+                                if let Ok(closed) = node
+                                    .position_mgr
+                                    .close_position(
+                                        pos_id,
+                                        Arc::clone(&dyn_exec),
+                                        "Auto-lifecycle exit: basis converged, APR collapsed, or Perp Margin Shield (<15% dist)",
+                                    )
+                                    .await
+                                {
+                                    info!(
+                                        position_id = %closed.id,
+                                        symbol = %closed.symbol,
+                                        archetype = %closed.position_archetype,
+                                        net_pnl_usd = %closed.net_pnl_usd,
+                                        "arb-worker 自动完成对冲持仓收敛/风控平仓闭环"
+                                    );
+                                }
+                            }
+                        }
                         if pulse_ticks.is_multiple_of(30) {
                             node.emit_health_pulse_log();
                         }

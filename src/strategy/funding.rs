@@ -10,14 +10,12 @@ use crate::types::{
     PlannedLeg, Side, StrategyKind,
 };
 
-/// 策略允许的最大盘口陈旧毫秒数。
-const MAX_STRATEGY_BOOK_STALENESS_MS: i64 = 12_000;
 /// 策略允许的最大资金费率快照陈旧毫秒数。
 const MAX_STRATEGY_FUNDING_STALENESS_MS: i64 = 180_000;
 /// 跨所双永续相对同所期现的费率门槛折算系数（双永续建仓费约 10 bps，较期现 15~25 bps 低约 35%）。
 const CROSS_PERP_THRESHOLD_RATIO: Decimal = dec!(0.65);
-/// 跨所双永续评估预期持仓结算周期数（6 个 8h 周期 = 48 小时，对应 <= 2 天回本要求）。
-const CROSS_PERP_HOLDING_CYCLES_8H: Decimal = dec!(6);
+/// 跨所双永续评估预期持仓小时数（48 小时，对应 <= 2 天回本要求，兼容 1h/2h/4h/8h 动态结算周期）。
+const CROSS_PERP_HOLDING_HOURS: u32 = 48;
 /// 跨所双永续允许的最大建仓价差偏离上限（超过 150 bps 视为异常脱钩不按吃息建仓）。
 const MAX_RATIONAL_FUNDING_BASIS_BPS: Decimal = dec!(150.0);
 
@@ -48,11 +46,8 @@ impl<'a> FundingScanContext<'a> {
         symbol: &str,
         instrument: InstrumentType,
     ) -> Option<std::sync::Arc<OrderBookSnapshot>> {
-        let book = self.store.get_book(ex, symbol, instrument)?;
-        if self.now_ms.saturating_sub(book.timestamp_ms) > MAX_STRATEGY_BOOK_STALENESS_MS {
-            return None;
-        }
-        Some(book)
+        self.store
+            .get_fresh_strategy_book(ex, symbol, instrument, self.now_ms, true)
     }
 }
 
@@ -132,9 +127,13 @@ impl FundingRateStrategy {
         symbol: &str,
     ) -> Option<ArbitrageOpportunity> {
         let funding = ctx.fresh_funding(ex, symbol)?;
+        let interval_hours = ctx.store.funding_interval_hours(ex, symbol);
+        let cycles_per_day = Decimal::from(24) / Decimal::from(interval_hours);
         let funding_bps = funding.funding_rate_bps();
-        let apr_pct = funding.annualized_yield_pct();
-        if funding_bps < ctx.cfg.min_funding_rate_bps || apr_pct < ctx.cfg.min_annualized_yield_pct
+        let equiv_8h_bps = funding_bps * (cycles_per_day / dec!(3));
+        let apr_pct = funding.annualized_yield_pct_for_interval(interval_hours);
+        if equiv_8h_bps < ctx.cfg.min_funding_rate_bps
+            || apr_pct < ctx.cfg.min_annualized_yield_pct
         {
             return None;
         }
@@ -157,7 +156,7 @@ impl FundingRateStrategy {
 
         let ex_cfg = ctx.exchanges.get(ex);
         let entry_fees_bps = ex_cfg.taker_fee_bps + ex_cfg.perp_taker_fee_bps;
-        let expected_carry_24h_bps = funding_bps * dec!(3);
+        let expected_carry_24h_bps = funding_bps * cycles_per_day;
         let gross_edge_bps = expected_carry_24h_bps + basis_bps;
         let net_edge_bps = gross_edge_bps - entry_fees_bps;
         if net_edge_bps <= dec!(1.0) {
@@ -171,12 +170,14 @@ impl FundingRateStrategy {
             strategy: StrategyKind::FundingRate,
             route_key: format!("funding:{}:{}", ex.as_str(), symbol),
             summary: format!(
-                "{} {} Cash & Carry: Long Spot @ {} / Short Perp @ {} (Funding {:.2} bps, {:.1}% APR)",
+                "{} {} Cash & Carry ({}h): Long Spot @ {} / Short Perp @ {} (Funding {:.2} bps/{}h, {:.1}% APR)",
                 ex,
                 symbol,
+                interval_hours,
                 spot_buy.avg_price.round_dp(4),
                 perp_short.avg_price.round_dp(4),
                 funding_bps,
+                interval_hours,
                 apr_pct
             ),
             gross_edge_bps: gross_edge_bps.round_dp(2),
@@ -239,10 +240,19 @@ impl FundingRateStrategy {
     ) -> Option<ArbitrageOpportunity> {
         let long_tick = ctx.fresh_funding(long_ex, symbol)?;
         let short_tick = ctx.fresh_funding(short_ex, symbol)?;
+        let long_hrs = ctx.store.funding_interval_hours(long_ex, symbol);
+        let short_hrs = ctx.store.funding_interval_hours(short_ex, symbol);
         let long_bps = long_tick.funding_rate_bps();
         let short_bps = short_tick.funding_rate_bps();
-        let diff_8h_bps = short_bps - long_bps;
-        let diff_apr_pct = short_tick.annualized_yield_pct() - long_tick.annualized_yield_pct();
+
+        let short_carry_48h_bps =
+            short_bps * (Decimal::from(CROSS_PERP_HOLDING_HOURS) / Decimal::from(short_hrs));
+        let long_carry_48h_bps =
+            long_bps * (Decimal::from(CROSS_PERP_HOLDING_HOURS) / Decimal::from(long_hrs));
+        let expected_carry_48h_bps = short_carry_48h_bps - long_carry_48h_bps;
+        let diff_8h_bps = expected_carry_48h_bps / dec!(6);
+        let diff_apr_pct = short_tick.annualized_yield_pct_for_interval(short_hrs)
+            - long_tick.annualized_yield_pct_for_interval(long_hrs);
 
         let min_diff_bps =
             (ctx.cfg.min_funding_rate_bps * CROSS_PERP_THRESHOLD_RATIO).max(dec!(1.5));
@@ -271,7 +281,6 @@ impl FundingRateStrategy {
 
         let entry_fees_bps = ctx.exchanges.get(long_ex).perp_taker_fee_bps
             + ctx.exchanges.get(short_ex).perp_taker_fee_bps;
-        let expected_carry_48h_bps = diff_8h_bps * CROSS_PERP_HOLDING_CYCLES_8H;
         let gross_edge_bps = expected_carry_48h_bps + entry_spread_bps;
         let net_edge_bps = gross_edge_bps - entry_fees_bps;
         if net_edge_bps < dec!(1.5) {
@@ -290,12 +299,14 @@ impl FundingRateStrategy {
                 short_ex.as_str()
             ),
             summary: format!(
-                "{} Cross-Perp Carry: Long {} ({:+.2}bps) / Short {} ({:+.2}bps) => Diff +{:.2}bps/8h ({:.1}% APR)",
+                "{} Cross-Perp Carry: Long {} ({:+.2}bps/{}h) / Short {} ({:+.2}bps/{}h) => Equiv +{:.2}bps/8h ({:.1}% APR)",
                 symbol,
                 long_ex,
                 long_bps,
+                long_hrs,
                 short_ex,
                 short_bps,
+                short_hrs,
                 diff_8h_bps,
                 diff_apr_pct
             ),

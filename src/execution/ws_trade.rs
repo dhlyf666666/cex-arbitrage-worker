@@ -12,7 +12,7 @@ use parking_lot::RwLock;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
@@ -22,7 +22,10 @@ use crate::execution::live::{sign_binance_query, sign_okx_request, CredentialVau
 use crate::market::connect_low_latency_ws;
 use crate::market::okx::okx_swap_contract_multiplier;
 use crate::persistence::ConfigManager;
-use crate::types::{to_exchange_symbol, ExchangeId, InstrumentType, OrderRequest, Side};
+use crate::types::{
+    to_exchange_symbol, ExchangeId, InstrumentType, MakerOrderProgress, OrderRequest, OrderType,
+    Side,
+};
 
 const BINANCE_SPOT_WS_TRADE_URL: &str = "wss://ws-api.binance.com:443/ws-api/v3";
 const BINANCE_PERP_WS_TRADE_URL: &str = "wss://ws-fapi.binance.com/ws-fapi/v1";
@@ -52,6 +55,8 @@ pub struct WsTradeMultiplexer {
     vault: CredentialVault,
     senders: Arc<RwLock<BTreeMap<usize, mpsc::Sender<String>>>>,
     pending: PendingOrderMap,
+    order_progress: Arc<DashMap<String, MakerOrderProgress>>,
+    fill_notify: Arc<Notify>,
     req_seq: Arc<AtomicU64>,
 }
 
@@ -62,8 +67,22 @@ impl WsTradeMultiplexer {
             vault,
             senders: Arc::new(RwLock::new(BTreeMap::new())),
             pending: Arc::new(DashMap::new()),
+            order_progress: Arc::new(DashMap::new()),
+            fill_notify: Arc::new(Notify::new()),
             req_seq: Arc::new(AtomicU64::new(1)),
         }
+    }
+
+    /// 读取私有 WebSocket 推送缓存中的订单最新成交进度（零网络往返）。
+    pub fn cached_maker_progress(&self, exchange_order_id: &str) -> Option<MakerOrderProgress> {
+        self.order_progress
+            .get(exchange_order_id)
+            .map(|e| e.value().clone())
+    }
+
+    /// 获取私有 WebSocket 成交通知唤醒句柄，供被动挂单状态机毫秒级响应成交事件。
+    pub fn fill_notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.fill_notify)
     }
 
     fn channel_slot(ch: WsTradeChannel) -> usize {
@@ -97,18 +116,48 @@ impl WsTradeMultiplexer {
         format!("{}-{}-{}", prefix, Utc::now().timestamp_millis(), n)
     }
 
+    fn resolve_channel(exchange: ExchangeId, instrument: InstrumentType) -> Option<WsTradeChannel> {
+        match (exchange, instrument) {
+            (ExchangeId::Binance, InstrumentType::Spot) => Some(WsTradeChannel::BinanceSpot),
+            (ExchangeId::Binance, InstrumentType::Perp) => Some(WsTradeChannel::BinancePerp),
+            (ExchangeId::Okx, _) => Some(WsTradeChannel::OkxPrivate),
+            (ExchangeId::Bybit, _) => Some(WsTradeChannel::BybitV5),
+            _ => None,
+        }
+    }
+
+    /// 尝试通过常驻 WebSocket 交易连接极速撤销被动挂单；未建连时返回 `None` 以便无缝回退 REST 撤单。
+    pub async fn try_cancel_order(
+        &self,
+        req: &OrderRequest,
+        exchange_order_id: &str,
+    ) -> Option<Result<()>> {
+        let ch = Self::resolve_channel(req.exchange, req.instrument)?;
+        let sender = self.get_sender(ch)?;
+        let (req_id, frame_str) = self.build_outbound_cancel_frame(ch, req, exchange_order_id)?;
+        let (ack_tx, ack_rx) = oneshot::channel();
+        self.pending.insert(req_id.clone(), ack_tx);
+        if sender.try_send(frame_str).is_err() {
+            self.pending.remove(&req_id);
+            return None;
+        }
+        let wait_res =
+            tokio::time::timeout(Duration::from_millis(WS_ORDER_ACK_TIMEOUT_MS), ack_rx).await;
+        self.pending.remove(&req_id);
+        match wait_res {
+            Ok(Ok(Ok(_))) => Some(Ok(())),
+            Ok(Ok(Err(err))) => Some(Err(err)),
+            Ok(Err(_)) => Some(Err(anyhow!("WS trade channel closed during cancel"))),
+            Err(_) => Some(Err(anyhow!("WS cancel ack timed out"))),
+        }
+    }
+
     /// 尝试通过已就绪的常驻 WebSocket 交易连接直接下单；若该所交易流尚未就绪或未配置密钥则返回 `None`，由调用方零等待无缝走预热 REST 连接池。
     pub async fn try_place_order(
         &self,
         req: &OrderRequest,
     ) -> Option<Result<(String, Decimal, Decimal)>> {
-        let ch = match (req.exchange, req.instrument) {
-            (ExchangeId::Binance, InstrumentType::Spot) => WsTradeChannel::BinanceSpot,
-            (ExchangeId::Binance, InstrumentType::Perp) => WsTradeChannel::BinancePerp,
-            (ExchangeId::Okx, _) => WsTradeChannel::OkxPrivate,
-            (ExchangeId::Bybit, _) => WsTradeChannel::BybitV5,
-            _ => return None,
-        };
+        let ch = Self::resolve_channel(req.exchange, req.instrument)?;
         let sender = self.get_sender(ch)?;
         let (req_id, frame_str) = self.build_outbound_order_frame(ch, req)?;
         let (ack_tx, ack_rx) = oneshot::channel();
@@ -160,6 +209,82 @@ impl WsTradeMultiplexer {
             WsTradeChannel::BybitV5 => {
                 let req_id = self.next_req_id("byb");
                 let frame = build_bybit_ws_order_frame(&req_id, req, now_ms);
+                Some((req_id, frame.to_string()))
+            }
+        }
+    }
+
+    fn build_outbound_cancel_frame(
+        &self,
+        ch: WsTradeChannel,
+        req: &OrderRequest,
+        exchange_order_id: &str,
+    ) -> Option<(String, String)> {
+        let now_ms = Utc::now().timestamp_millis();
+        match ch {
+            WsTradeChannel::BinanceSpot | WsTradeChannel::BinancePerp => {
+                let creds = self.vault.get();
+                let api_key = creds.binance_key.as_deref()?;
+                let secret = creds.binance_secret.as_deref()?;
+                let req_id = self.next_req_id("bnc");
+                let symbol = to_exchange_symbol(ExchangeId::Binance, &req.symbol, req.instrument);
+                let mut sorted = BTreeMap::new();
+                sorted.insert("apiKey", api_key.to_string());
+                sorted.insert("orderId", exchange_order_id.to_string());
+                sorted.insert("recvWindow", WS_RECV_WINDOW_MS.to_string());
+                sorted.insert("symbol", symbol);
+                sorted.insert("timestamp", now_ms.to_string());
+                let query = sorted
+                    .iter()
+                    .map(|(k, v)| format!("{}={}", k, v))
+                    .collect::<Vec<_>>()
+                    .join("&");
+                let sig = sign_binance_query(secret, &query);
+                let mut params = serde_json::Map::new();
+                for (k, v) in sorted {
+                    params.insert(k.to_string(), json!(v));
+                }
+                params.insert("signature".to_string(), json!(sig));
+                let frame = json!({
+                    "id": req_id,
+                    "method": "order.cancel",
+                    "params": params
+                });
+                Some((req_id, frame.to_string()))
+            }
+            WsTradeChannel::OkxPrivate => {
+                let req_id = self.next_req_id("okxc");
+                let inst_id = to_exchange_symbol(ExchangeId::Okx, &req.symbol, req.instrument);
+                let frame = json!({
+                    "id": req_id,
+                    "op": "cancel-order",
+                    "args": [{
+                        "instId": inst_id,
+                        "ordId": exchange_order_id
+                    }]
+                });
+                Some((req_id, frame.to_string()))
+            }
+            WsTradeChannel::BybitV5 => {
+                let req_id = self.next_req_id("bybc");
+                let category = match req.instrument {
+                    InstrumentType::Spot => "spot",
+                    InstrumentType::Perp => "linear",
+                };
+                let symbol = to_exchange_symbol(ExchangeId::Bybit, &req.symbol, req.instrument);
+                let frame = json!({
+                    "reqId": req_id,
+                    "header": {
+                        "X-BAPI-TIMESTAMP": now_ms.to_string(),
+                        "X-BAPI-RECV-WINDOW": WS_RECV_WINDOW_MS.to_string()
+                    },
+                    "op": "order.cancel",
+                    "args": [{
+                        "category": category,
+                        "symbol": symbol,
+                        "orderId": exchange_order_id
+                    }]
+                });
                 Some((req_id, frame.to_string()))
             }
         }
@@ -284,7 +409,13 @@ impl WsTradeMultiplexer {
                         anyhow::bail!("WS trade stream closed");
                     };
                     match msg? {
-                        Message::Text(text) => dispatch_ws_trade_response(ch, &text, &self.pending),
+                        Message::Text(text) => dispatch_ws_trade_response(
+                            ch,
+                            &text,
+                            &self.pending,
+                            &self.order_progress,
+                            &self.fill_notify,
+                        ),
                         Message::Ping(payload) => ws.send(Message::Pong(payload)).await?,
                         Message::Close(_) => anyhow::bail!("WS trade server closed session"),
                         _ => {}
@@ -333,7 +464,13 @@ impl WsTradeMultiplexer {
                     .ok_or_else(|| anyhow!("missing OKX passphrase"))?;
                 let login = build_okx_ws_login_frame(key, sec, pass, Utc::now().timestamp());
                 ws.send(Message::Text(login.to_string())).await?;
-                await_auth_confirmation(ws, "okx").await
+                await_auth_confirmation(ws, "okx").await?;
+                let sub_orders = json!({
+                    "op": "subscribe",
+                    "args": [{ "channel": "orders", "instType": "ANY" }]
+                });
+                ws.send(Message::Text(sub_orders.to_string())).await?;
+                Ok(())
             }
             WsTradeChannel::BybitV5 => {
                 let key = creds
@@ -400,13 +537,26 @@ where
     Ok(())
 }
 
-fn dispatch_ws_trade_response(ch: WsTradeChannel, text: &str, pending: &PendingOrderMap) {
+fn dispatch_ws_trade_response(
+    ch: WsTradeChannel,
+    text: &str,
+    pending: &PendingOrderMap,
+    order_progress: &DashMap<String, MakerOrderProgress>,
+    fill_notify: &Notify,
+) {
     if text == "pong" {
         return;
     }
     let Ok(val) = serde_json::from_str::<Value>(text) else {
         return;
     };
+    if ch == WsTradeChannel::OkxPrivate
+        && val["arg"]["channel"].as_str() == Some("orders")
+        && val["data"].is_array()
+    {
+        ingest_okx_private_order_push(&val["data"], order_progress, fill_notify);
+        return;
+    }
     let req_id_opt = match ch {
         WsTradeChannel::BinanceSpot | WsTradeChannel::BinancePerp | WsTradeChannel::OkxPrivate => {
             val.get("id").and_then(Value::as_str)
@@ -420,6 +570,48 @@ fn dispatch_ws_trade_response(ch: WsTradeChannel, text: &str, pending: &PendingO
         return;
     };
     let _ = tx.send(validate_venue_ws_ack(ch, val));
+}
+
+fn ingest_okx_private_order_push(
+    data: &Value,
+    order_progress: &DashMap<String, MakerOrderProgress>,
+    fill_notify: &Notify,
+) {
+    let Some(arr) = data.as_array() else {
+        return;
+    };
+    for item in arr {
+        let Some(ord_id) = item["ordId"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let inst_id = item["instId"].as_str().unwrap_or_default();
+        let raw_fill = item["accFillSz"]
+            .as_str()
+            .and_then(|s| Decimal::from_str(s).ok())
+            .unwrap_or(Decimal::ZERO);
+        let filled_qty = if inst_id.ends_with("-SWAP") {
+            let base = inst_id.split('-').next().unwrap_or("BTC");
+            (raw_fill * okx_swap_contract_multiplier(base)).normalize()
+        } else {
+            raw_fill
+        };
+        let avg_px = item["avgPx"]
+            .as_str()
+            .and_then(|s| Decimal::from_str(s).ok())
+            .unwrap_or(Decimal::ZERO);
+        let state = item["state"].as_str().unwrap_or_default();
+        let is_terminal = matches!(state, "filled" | "canceled" | "mmp_canceled");
+        order_progress.insert(
+            ord_id.to_string(),
+            MakerOrderProgress {
+                exchange_order_id: ord_id.to_string(),
+                filled_qty,
+                avg_fill_price: avg_px,
+                is_terminal,
+            },
+        );
+        fill_notify.notify_waiters();
+    }
 }
 
 fn validate_venue_ws_ack(ch: WsTradeChannel, val: Value) -> Result<Value> {
@@ -457,11 +649,18 @@ fn parse_ws_order_fill(req: &OrderRequest, val: &Value) -> Result<(String, Decim
                 .as_i64()
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| "binance-ws-live".to_string());
-            let exec_qty = res["executedQty"]
-                .as_str()
-                .and_then(|s| Decimal::from_str(s).ok())
-                .filter(|q| *q > Decimal::ZERO)
-                .unwrap_or(req.quantity);
+            let parsed_exec = res
+                .get("executedQty")
+                .and_then(Value::as_str)
+                .and_then(|s| Decimal::from_str(s).ok());
+            let exec_qty = match parsed_exec {
+                Some(q) => q,
+                None if req.order_type == OrderType::PostOnly => Decimal::ZERO,
+                None => req.quantity,
+            };
+            if req.order_type == OrderType::IocLimit && exec_qty <= Decimal::ZERO {
+                return Err(anyhow!("Binance WS IOC order expired with zero fill"));
+            }
             let quote_qty = res["cummulativeQuoteQty"]
                 .as_str()
                 .or_else(|| res["cumQuote"].as_str())
@@ -483,20 +682,30 @@ fn parse_ws_order_fill(req: &OrderRequest, val: &Value) -> Result<(String, Decim
                 .as_str()
                 .unwrap_or("okx-ws-live")
                 .to_string();
-            Ok((ord_id, req.quantity, fallback_px))
+            let init_qty = if req.order_type == OrderType::PostOnly {
+                Decimal::ZERO
+            } else {
+                req.quantity
+            };
+            Ok((ord_id, init_qty, fallback_px))
         }
         ExchangeId::Bybit => {
             let ord_id = val["data"]["orderId"]
                 .as_str()
                 .unwrap_or("bybit-ws-live")
                 .to_string();
-            Ok((ord_id, req.quantity, fallback_px))
+            let init_qty = if req.order_type == OrderType::PostOnly {
+                Decimal::ZERO
+            } else {
+                req.quantity
+            };
+            Ok((ord_id, init_qty, fallback_px))
         }
         _ => Err(anyhow!("unsupported WS trade exchange")),
     }
 }
 
-/// 构建 Binance WebSocket API `order.place` 签名请求帧（严格按参数名 ASCII 字典序签名）。
+/// 构建 Binance WebSocket API `order.place` 签名请求帧（严格按参数名 ASCII 字典序签名，支持 Market / IOC / Post-Only）。
 pub fn build_binance_ws_order_frame(
     req_id: &str,
     req: &OrderRequest,
@@ -511,12 +720,34 @@ pub fn build_binance_ws_order_frame(
     let mut sorted = BTreeMap::new();
     sorted.insert("apiKey", api_key.to_string());
     sorted.insert("newClientOrderId", req.client_order_id.clone());
-    sorted.insert("quantity", qty_str.clone());
+    sorted.insert("quantity", qty_str);
     sorted.insert("recvWindow", WS_RECV_WINDOW_MS.to_string());
-    sorted.insert("side", side_str.clone());
-    sorted.insert("symbol", symbol.clone());
+    sorted.insert("side", side_str);
+    sorted.insert("symbol", symbol);
     sorted.insert("timestamp", timestamp_ms.to_string());
-    sorted.insert("type", "MARKET".to_string());
+
+    match (
+        req.order_type,
+        req.limit_price.filter(|p| *p > Decimal::ZERO),
+    ) {
+        (OrderType::PostOnly, Some(px)) => {
+            sorted.insert("price", px.normalize().to_string());
+            if req.instrument == InstrumentType::Spot {
+                sorted.insert("type", "LIMIT_MAKER".to_string());
+            } else {
+                sorted.insert("timeInForce", "GTX".to_string());
+                sorted.insert("type", "LIMIT".to_string());
+            }
+        }
+        (OrderType::IocLimit, Some(px)) => {
+            sorted.insert("price", px.normalize().to_string());
+            sorted.insert("timeInForce", "IOC".to_string());
+            sorted.insert("type", "LIMIT".to_string());
+        }
+        _ => {
+            sorted.insert("type", "MARKET".to_string());
+        }
+    }
 
     let query: String = sorted
         .iter()
@@ -525,20 +756,22 @@ pub fn build_binance_ws_order_frame(
         .join("&");
     let signature = sign_binance_query(secret, &query);
 
+    let mut params = serde_json::Map::new();
+    for (k, v) in sorted {
+        if k == "recvWindow" {
+            params.insert(k.to_string(), json!(WS_RECV_WINDOW_MS));
+        } else if k == "timestamp" {
+            params.insert(k.to_string(), json!(timestamp_ms));
+        } else {
+            params.insert(k.to_string(), json!(v));
+        }
+    }
+    params.insert("signature".to_string(), json!(signature));
+
     json!({
         "id": req_id,
         "method": "order.place",
-        "params": {
-            "apiKey": api_key,
-            "newClientOrderId": req.client_order_id,
-            "quantity": qty_str,
-            "recvWindow": WS_RECV_WINDOW_MS,
-            "side": side_str,
-            "symbol": symbol,
-            "timestamp": timestamp_ms,
-            "type": "MARKET",
-            "signature": signature
-        }
+        "params": params
     })
 }
 
@@ -562,7 +795,7 @@ pub fn build_okx_ws_login_frame(
     })
 }
 
-/// 构建 OKX V5 私有交易 WebSocket `"op": "order"` 下单帧（永续合约自动按 `ctVal` 面值换算整数张数）。
+/// 构建 OKX V5 私有交易 WebSocket `"op": "order"` 下单帧（支持 Market / IOC / Post-Only，永续合约自动换算张数）。
 pub fn build_okx_ws_order_frame(req_id: &str, req: &OrderRequest) -> Value {
     let inst_id = to_exchange_symbol(ExchangeId::Okx, &req.symbol, req.instrument);
     let (td_mode, sz_str) = match req.instrument {
@@ -582,11 +815,26 @@ pub fn build_okx_ws_order_frame(req_id: &str, req: &OrderRequest) -> Value {
         "tdMode": td_mode,
         "clOrdId": req.client_order_id.replace('-', ""),
         "side": side,
-        "ordType": "market",
         "sz": sz_str,
     });
-    if req.instrument == InstrumentType::Spot {
-        arg["tgtCcy"] = json!("base_ccy");
+    match (
+        req.order_type,
+        req.limit_price.filter(|p| *p > Decimal::ZERO),
+    ) {
+        (OrderType::PostOnly, Some(px)) => {
+            arg["ordType"] = json!("post_only");
+            arg["px"] = json!(px.normalize().to_string());
+        }
+        (OrderType::IocLimit, Some(px)) => {
+            arg["ordType"] = json!("ioc");
+            arg["px"] = json!(px.normalize().to_string());
+        }
+        _ => {
+            arg["ordType"] = json!("market");
+            if req.instrument == InstrumentType::Spot {
+                arg["tgtCcy"] = json!("base_ccy");
+            }
+        }
     }
     json!({
         "id": req_id,
@@ -605,7 +853,7 @@ pub fn build_bybit_ws_auth_frame(api_key: &str, secret: &str, expires_ms: i64) -
     })
 }
 
-/// 构建 Bybit V5 WebSocket Trade `"op": "order.create"` 下单帧。
+/// 构建 Bybit V5 WebSocket Trade `"op": "order.create"` 下单帧（支持 Market / IOC / PostOnly）。
 pub fn build_bybit_ws_order_frame(req_id: &str, req: &OrderRequest, timestamp_ms: i64) -> Value {
     let category = match req.instrument {
         InstrumentType::Spot => "spot",
@@ -620,12 +868,29 @@ pub fn build_bybit_ws_order_frame(req_id: &str, req: &OrderRequest, timestamp_ms
         "category": category,
         "symbol": symbol,
         "side": side,
-        "orderType": "Market",
         "qty": req.quantity.normalize().to_string(),
         "orderLinkId": req.client_order_id,
     });
-    if req.instrument == InstrumentType::Spot {
-        arg["marketUnit"] = json!("baseCoin");
+    match (
+        req.order_type,
+        req.limit_price.filter(|p| *p > Decimal::ZERO),
+    ) {
+        (OrderType::PostOnly, Some(px)) => {
+            arg["orderType"] = json!("Limit");
+            arg["timeInForce"] = json!("PostOnly");
+            arg["price"] = json!(px.normalize().to_string());
+        }
+        (OrderType::IocLimit, Some(px)) => {
+            arg["orderType"] = json!("Limit");
+            arg["timeInForce"] = json!("IOC");
+            arg["price"] = json!(px.normalize().to_string());
+        }
+        _ => {
+            arg["orderType"] = json!("Market");
+            if req.instrument == InstrumentType::Spot {
+                arg["marketUnit"] = json!("baseCoin");
+            }
+        }
     }
     json!({
         "reqId": req_id,

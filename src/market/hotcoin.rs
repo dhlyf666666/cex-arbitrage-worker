@@ -676,7 +676,7 @@ async fn connect_hotcoin_once(
     }
 
     let seq_counter = AtomicU64::new(1);
-    let mut keepalive = tokio::time::interval(Duration::from_secs(15));
+    let mut keepalive = tokio::time::interval(Duration::from_secs(4));
     keepalive.tick().await;
 
     loop {
@@ -685,17 +685,31 @@ async fn connect_hotcoin_once(
             _ = keepalive.tick() => {
                 if instrument == InstrumentType::Perp {
                     write.send(Message::Text(r#"{"event":"ping"}"#.to_string())).await?;
+                } else {
+                    write.send(Message::Ping(Vec::new())).await?;
                 }
             }
             msg = read.next() => {
                 let Some(frame) = msg else {
                     anyhow::bail!("Hotcoin WS stream closed");
                 };
+                let now_ms = Utc::now().timestamp_millis();
                 let raw_bytes: Vec<u8> = match frame? {
-                    Message::Binary(b) => b.to_vec(),
-                    Message::Text(t) => t.into_bytes(),
+                    Message::Binary(b) => {
+                        store.record_ws_heartbeat(ExchangeId::Hotcoin, instrument, now_ms);
+                        b.to_vec()
+                    }
+                    Message::Text(t) => {
+                        store.record_ws_heartbeat(ExchangeId::Hotcoin, instrument, now_ms);
+                        t.into_bytes()
+                    }
                     Message::Ping(p) => {
+                        store.record_ws_heartbeat(ExchangeId::Hotcoin, instrument, now_ms);
                         write.send(Message::Pong(p)).await?;
+                        continue;
+                    }
+                    Message::Pong(_) => {
+                        store.record_ws_heartbeat(ExchangeId::Hotcoin, instrument, now_ms);
                         continue;
                     }
                     Message::Close(_) => anyhow::bail!("Hotcoin WS server sent close"),
