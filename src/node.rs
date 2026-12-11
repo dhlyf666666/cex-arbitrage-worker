@@ -12,7 +12,7 @@ use tokio::task::JoinHandle;
 use tracing::info;
 
 use crate::agent::lease_fencer::LeaseFencer;
-use crate::agent::outbox::ResilientOutbox;
+use crate::agent::outbox::{spawn_worker_decay_probe, ResilientOutbox};
 use crate::catalog::InstrumentCatalog;
 use crate::config::SystemConfig;
 use crate::execution::coordinator::ExecutionCoordinator;
@@ -25,6 +25,9 @@ use crate::market::store::MarketStore;
 use crate::oms::OmsAccountingEngine;
 use crate::persistence::ConfigManager;
 use crate::positions::PositionManager;
+use crate::quant::feature_store::QuantFeatureCollector;
+use crate::quant::strategy::QuantAlphaEngine;
+use crate::quant::FeatureStoreStatusSnapshot;
 use crate::risk::RiskEngine;
 use crate::runtime::ClusterRuntime;
 use crate::strategy::StrategyEngine;
@@ -48,12 +51,16 @@ pub fn lease_matches_opportunity(
                 !rk.starts_with("maker_taker:")
                     && !rk.starts_with("perp_spatial:")
                     && !rk.starts_with("basis_mr:")
+                    && !rk.starts_with("quant_")
             }
             "spatial_maker_taker" => rk.starts_with("maker_taker:") || rk.starts_with("spatial:"),
             "perp_spatial_taker" => rk.starts_with("perp_spatial:"),
             "perp_basis_mean_reversion" => rk.starts_with("basis_mr:"),
+            "quant_xs_momentum" => rk.starts_with("quant_xs:"),
             "vip_volume_rebalance_assist" => {
-                !rk.starts_with("maker_taker:") && !rk.starts_with("basis_mr:")
+                !rk.starts_with("maker_taker:")
+                    && !rk.starts_with("basis_mr:")
+                    && !rk.starts_with("quant_")
             }
             _ => false,
         },
@@ -67,7 +74,12 @@ pub fn lease_matches_opportunity(
             "stablecoin_bridge_fx" => rk.starts_with("stable_bridge:"),
             _ => false,
         },
-        StrategyKind::Dislocation => lease.archetype_key == "dislocation_wick_sniper",
+        StrategyKind::Dislocation => match lease.archetype_key.as_str() {
+            "dislocation_wick_sniper" => !rk.starts_with("quant_"),
+            "quant_obi_reversal" => rk.starts_with("quant_obi:"),
+            "quant_vol_breakout" => rk.starts_with("quant_breakout:"),
+            _ => false,
+        },
     };
     if !arch_matches {
         return false;
@@ -135,6 +147,8 @@ pub struct WorkerExecutionNode {
     pub position_mgr: PositionManager,
     pub oms: OmsAccountingEngine,
     pub sim_controller: SimulationController,
+    pub quant_engine: QuantAlphaEngine,
+    pub feature_collector: QuantFeatureCollector,
     pub cluster: ClusterRuntime,
     pub fencer: LeaseFencer,
     pub outbox: ResilientOutbox,
@@ -227,6 +241,8 @@ impl WorkerExecutionNode {
             position_mgr: PositionManager::new_in_memory(),
             oms: OmsAccountingEngine::new(),
             sim_controller: SimulationController::new(),
+            quant_engine: QuantAlphaEngine::new(),
+            feature_collector: QuantFeatureCollector::from_env(),
             cluster,
             fencer: LeaseFencer::new(),
             outbox: ResilientOutbox::new(512),
@@ -288,6 +304,15 @@ impl WorkerExecutionNode {
         self.active_ws_streams.load(Ordering::Relaxed)
     }
 
+    /// 返回当前嵌入式列式 Parquet 特征库落盘状态与三套规则量化策略实盘模拟验真战绩。
+    pub fn feature_store_status(&self) -> FeatureStoreStatusSnapshot {
+        let now_ms = Utc::now().timestamp_millis();
+        let (tracked, paper_stats) = self
+            .quant_engine
+            .paper_verification_snapshot(&self.store, now_ms);
+        self.feature_collector.status_snapshot(tracked, paper_stats)
+    }
+
     pub fn rebuild_shard_index(
         &self,
         leased_symbols: &[String],
@@ -335,15 +360,44 @@ impl WorkerExecutionNode {
         );
 
         let active_leases_opt = self.leased_instances.read().clone();
+        let quant_universe: Vec<String> = match active_leases_opt.as_ref() {
+            Some(leases) if !leases.is_empty() => {
+                let mut syms = Vec::new();
+                for l in leases.iter().filter(|l| l.enabled) {
+                    for s in &l.symbols {
+                        if s.ends_with("/USDT") && !syms.contains(s) {
+                            syms.push(s.clone());
+                        }
+                    }
+                }
+                syms
+            }
+            _ => cfg.symbols.clone(),
+        };
+        if let Some((feature_snaps, quant_signals)) =
+            self.quant_engine
+                .poll_cycle(&quant_universe, &self.store, &cfg.exchanges, now_ms)
+        {
+            self.feature_collector
+                .ingest_snapshots(&feature_snaps, now_ms);
+            opps.extend(quant_signals);
+        }
+
         if let Some(ref leases) = active_leases_opt {
             opps.retain(|o| leases.iter().any(|l| lease_matches_opportunity(l, o)));
         }
 
-        // 在分布式集群租约模式下，按策略时间尺度去重：价差类 1.5s / <0.5bps，资金费率持仓类 120s / <3.0bps，防止静态费率对刷爆队列与统计榜
+        // 在分布式集群租约模式下，按策略时间尺度去重：价差类 1.5s，资金费率 120s，量化截面 180s，量化突破 60s，量化微观反转 20s
         if active_leases_opt.is_some() {
             let mut dedup = self.signal_dedup.lock();
             opps.retain(|o| {
-                let (win_ms, jump_bps) = if o.strategy == StrategyKind::FundingRate {
+                let (win_ms, jump_bps) = if o.route_key.starts_with("quant_xs:") {
+                    (180_000i64, dec!(4.0))
+                } else if o.route_key.starts_with("quant_breakout:") {
+                    (60_000i64, dec!(3.5))
+                } else if o.route_key.starts_with("quant_obi:") {
+                    (20_000i64, dec!(2.5))
+                } else if o.strategy == StrategyKind::FundingRate {
                     (120_000i64, dec!(3.0))
                 } else {
                     (1_500i64, dec!(0.5))
@@ -372,9 +426,14 @@ impl WorkerExecutionNode {
                 route = %opp.route_key,
                 net_edge_bps = %opp.net_edge_bps,
                 expected_profit_usd = %opp.expected_profit_usd,
-                "arb-worker 捕获到符合租约条件的实时套利信号"
+                "arb-worker 捕获到符合租约条件的实时套利/量化信号"
             );
-            self.outbox.enqueue_opportunity(opp.clone());
+            self.quant_engine.record_accepted_quant_signal(opp);
+            if self.outbox.enqueue_opportunity(opp.clone())
+                && tokio::runtime::Handle::try_current().is_ok()
+            {
+                spawn_worker_decay_probe(self.outbox.clone(), opp.clone(), self.store.clone());
+            }
         }
 
         if self.is_paused() {

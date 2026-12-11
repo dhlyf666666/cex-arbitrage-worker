@@ -54,11 +54,48 @@ impl ExecutionCoordinator {
     }
 
     pub async fn execute_opportunity(&self, opp: &ArbitrageOpportunity) -> ExecutionReport {
+        if opp.legs.len() == 1 {
+            return self.execute_single_leg_directional(opp).await;
+        }
         match opp.strategy {
             StrategyKind::Spatial | StrategyKind::FundingRate | StrategyKind::Dislocation => {
                 self.execute_concurrent_two_leg(opp).await
             }
             StrategyKind::Triangular => self.execute_sequential_triangular(opp).await,
+        }
+    }
+
+    async fn execute_single_leg_directional(&self, opp: &ArbitrageOpportunity) -> ExecutionReport {
+        let start = Instant::now();
+        let exec_id = Uuid::new_v4();
+        let now_ms = Utc::now().timestamp_millis();
+        let leg0 = &opp.legs[0];
+        let req0 = Self::build_request(leg0, leg0.quantity, false);
+        let res0 = self.executor.execute_order(0, req0).await;
+        let status = if res0.success {
+            self.risk.record_execution_success();
+            ExecutionStatus::Filled
+        } else {
+            self.risk
+                .record_execution_failure("Single-leg directional quant order failed");
+            ExecutionStatus::RolledBack
+        };
+        let total_fees = res0.fee_usd.round_dp(4);
+        ExecutionReport {
+            execution_id: exec_id,
+            opportunity_id: opp.id,
+            strategy: opp.strategy,
+            summary: opp.summary.clone(),
+            status,
+            notional_usd: opp.notional_usd,
+            expected_profit_usd: opp.expected_profit_usd,
+            realized_pnl_usd: (-total_fees).round_dp(4),
+            total_fees_usd: total_fees,
+            leg_results: vec![res0],
+            rollback_results: Vec::new(),
+            total_latency_us: start.elapsed().as_micros() as u64,
+            timestamp_ms: now_ms,
+            notes: "Directional quant Perp leg executed".to_string(),
         }
     }
 
@@ -465,6 +502,9 @@ impl ExecutionCoordinator {
         res1: &LegExecutionResult,
         total_fees: Decimal,
     ) -> Decimal {
+        if res0.symbol != res1.symbol {
+            return -total_fees;
+        }
         let (buy_res, sell_res) = if res0.side == Side::Buy {
             (res0, res1)
         } else {

@@ -294,7 +294,7 @@ impl InstrumentCatalog {
         self.catalog_epoch.load(Ordering::Relaxed)
     }
 
-    /// 判断某交易所在给定市场是否已上架该交易对（未完成首次同步的市场默认放行以兼容离线单测）。
+    /// 判断某交易所在给定市场是否已上架该交易对（AstralX 仅开放 USDT 计价盘口，未完成首次同步的其余市场默认放行以兼容离线单测）。
     pub fn is_pair_listed(
         &self,
         exchange: ExchangeId,
@@ -302,6 +302,9 @@ impl InstrumentCatalog {
         instrument: InstrumentType,
     ) -> bool {
         let sym = symbol.trim().to_uppercase();
+        if exchange == ExchangeId::Astralx && !sym.ends_with("/USDT") {
+            return false;
+        }
         if self
             .unlisted_overrides
             .read()

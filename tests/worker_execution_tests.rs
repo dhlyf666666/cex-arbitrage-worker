@@ -819,3 +819,185 @@ fn test_expanded_non_vip_algorithms_perp_spatial_maker_taker_zscore_funding_and_
     );
     SpatialArbitrageStrategy::clear_perp_spread_history();
 }
+
+#[test]
+fn test_worker_astralx_usdt_filter_and_zero_hop_multi_algo_decay_probe() {
+    use cex_arbitrage_worker::agent::outbox::{
+        measure_opportunity_current_net_bps, AlphaDecaySample, ResilientOutbox,
+    };
+    use cex_arbitrage_worker::catalog::InstrumentCatalog;
+    use cex_arbitrage_worker::market::store::MarketStore;
+    use cex_arbitrage_worker::types::{ArbitrageOpportunity, PlannedLeg, Side, StrategyKind};
+    use uuid::Uuid;
+
+    // 1. AstralX catalog skips cross/stablecoin pairs while keeping all /USDT pairs
+    let cat = InstrumentCatalog::new();
+    let pairs = vec![
+        "BTC/USDT".to_string(),
+        "BCH/USDT".to_string(),
+        "SOL/BTC".to_string(),
+        "SOL/USDC".to_string(),
+        "SOL/FDUSD".to_string(),
+        "XRP/BTC".to_string(),
+    ];
+    assert_eq!(
+        cat.filter_listed_symbols(ExchangeId::Astralx, &pairs, InstrumentType::Spot),
+        vec!["BTC/USDT".to_string(), "BCH/USDT".to_string()]
+    );
+    assert_eq!(
+        cat.filter_listed_symbols(ExchangeId::Astralx, &pairs, InstrumentType::Perp),
+        vec!["BTC/USDT".to_string(), "BCH/USDT".to_string()]
+    );
+
+    // 2. Worker zero-hop decay evaluator handles Maker-Taker, Basis-MR, and 3-leg Stablecoin Bridge
+    let store = MarketStore::new();
+    let now = Utc::now().timestamp_millis();
+    store.update_book(make_book(
+        ExchangeId::Hotcoin,
+        "BNB/USDT",
+        InstrumentType::Perp,
+        vec![(dec!(600.00), dec!(10.0))],
+        vec![(dec!(600.12), dec!(10.0))],
+        now,
+    ));
+    store.update_book(make_book(
+        ExchangeId::Binance,
+        "BNB/USDT",
+        InstrumentType::Perp,
+        vec![(dec!(600.90), dec!(10.0))],
+        vec![(dec!(601.00), dec!(10.0))],
+        now,
+    ));
+    let maker_taker_opp = ArbitrageOpportunity {
+        id: Uuid::new_v4(),
+        strategy: StrategyKind::Spatial,
+        route_key: "maker_taker:BNB/USDT:hotcoin:binance".to_string(),
+        summary: "BNB Maker-Taker".to_string(),
+        gross_edge_bps: dec!(15.0),
+        estimated_fees_bps: dec!(8.8),
+        net_edge_bps: dec!(6.2),
+        notional_usd: dec!(1200),
+        expected_profit_usd: dec!(0.74),
+        annualized_yield_pct: None,
+        legs: vec![
+            PlannedLeg {
+                leg_index: 0,
+                exchange: ExchangeId::Hotcoin,
+                symbol: "BNB/USDT".to_string(),
+                instrument: InstrumentType::Perp,
+                side: Side::Buy,
+                expected_price: dec!(600.00),
+                quantity: dec!(2.0),
+            },
+            PlannedLeg {
+                leg_index: 1,
+                exchange: ExchangeId::Binance,
+                symbol: "BNB/USDT".to_string(),
+                instrument: InstrumentType::Perp,
+                side: Side::Sell,
+                expected_price: dec!(600.90),
+                quantity: dec!(2.0),
+            },
+        ],
+        detected_at_ms: now,
+    };
+    let mt_net = measure_opportunity_current_net_bps(&store, &maker_taker_opp).unwrap();
+    assert_eq!(mt_net.round_dp(2), dec!(6.20));
+
+    // Partial count pop preserves in-flight decay samples
+    let outbox = ResilientOutbox::new(32);
+    outbox.enqueue_decay_sample(AlphaDecaySample {
+        opportunity_id: maker_taker_opp.id,
+        symbol: "BNB/USDT".to_string(),
+        route_key: maker_taker_opp.route_key.clone(),
+        initial_net_edge_bps: dec!(6.20),
+        edge_after_50ms_bps: dec!(6.20),
+        edge_after_150ms_bps: dec!(5.90),
+        survived_50ms: true,
+        timestamp_ms: now,
+    });
+    outbox.enqueue_decay_sample(AlphaDecaySample {
+        opportunity_id: Uuid::new_v4(),
+        symbol: "SOL/USDT".to_string(),
+        route_key: "perp_spatial:SOL/USDT:okx:bybit".to_string(),
+        initial_net_edge_bps: dec!(7.10),
+        edge_after_50ms_bps: dec!(6.80),
+        edge_after_150ms_bps: dec!(6.40),
+        survived_50ms: true,
+        timestamp_ms: now,
+    });
+    outbox.clear_flushed_counts(0, 0, 1);
+    assert_eq!(outbox.pending_decay_samples().len(), 1);
+    assert_eq!(outbox.pending_decay_samples()[0].symbol, "SOL/USDT");
+}
+
+#[test]
+fn test_worker_quant_strategies_and_snappy_parquet_feature_alignment() {
+    use cex_arbitrage_worker::market::store::MarketStore;
+    use cex_arbitrage_worker::quant::feature_store::QuantFeatureCollector;
+    use cex_arbitrage_worker::quant::parquet_writer::inspect_parquet_file_rows;
+    use cex_arbitrage_worker::quant::strategy::QuantAlphaEngine;
+    use uuid::Uuid;
+
+    let tmp_dir = std::env::temp_dir().join(format!("worker_pq_{}", Uuid::new_v4()));
+    let collector = QuantFeatureCollector::new_with_options(tmp_dir.clone(), true, 7, 2, 15_000);
+    let quant = QuantAlphaEngine::new_with_horizons(15_000, 15_000);
+    let store = MarketStore::new();
+    let cfg = SystemConfig::default();
+    let syms = vec!["SOL/USDT".to_string(), "ETH/USDT".to_string()];
+    let t0 = Utc::now().timestamp_millis() - 60_000;
+
+    // Step 0..3 normal baseline, Step 4 sharp oversold dip on SOL with thick L2 bid wall -> triggers quant_obi reversal!
+    let mut obi_triggered = false;
+    for step in 0..5 {
+        let ts = t0 + (step as i64) * 15_500;
+        let sol_px = if step < 4 { dec!(150.00) } else { dec!(149.10) };
+        let (bid_q, ask_q) = if step < 4 {
+            (dec!(100), dec!(100))
+        } else {
+            (dec!(950), dec!(120))
+        };
+        store.update_book(make_book(
+            ExchangeId::Binance,
+            "SOL/USDT",
+            InstrumentType::Perp,
+            vec![(sol_px - dec!(0.02), bid_q)],
+            vec![(sol_px + dec!(0.02), ask_q)],
+            ts,
+        ));
+        store.update_book(make_book(
+            ExchangeId::Binance,
+            "ETH/USDT",
+            InstrumentType::Perp,
+            vec![(dec!(3400.0), dec!(50))],
+            vec![(dec!(3400.4), dec!(50))],
+            ts,
+        ));
+        if let Some((snaps, sigs)) = quant.poll_cycle(&syms, &store, &cfg.exchanges, ts) {
+            collector.ingest_snapshots(&snaps, ts);
+            if sigs
+                .iter()
+                .any(|o| o.route_key.starts_with("quant_obi:SOL/USDT:"))
+            {
+                obi_triggered = true;
+            }
+        }
+    }
+    assert!(
+        obi_triggered,
+        "OBI + Z-Score oversold reversal must trigger on sharp dip with bid absorption"
+    );
+
+    let _ = collector.force_flush(t0 + 80_000);
+    let st = collector.status_snapshot(2, Vec::new());
+    assert!(st.matured_rows_flushed_total >= 4);
+    assert_eq!(st.parquet_files_count, 1);
+    let (rows, rgs) = inspect_parquet_file_rows(&tmp_dir.join(&st.files[0].file_name)).unwrap();
+    assert_eq!(rows, st.matured_rows_flushed_total);
+    assert!(
+        rgs >= 2,
+        "Multiple incremental flushes must append RowGroups cleanly"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

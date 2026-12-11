@@ -9,6 +9,7 @@ pub mod observability;
 pub mod oms;
 pub mod persistence;
 pub mod positions;
+pub mod quant;
 pub mod risk;
 pub mod runtime;
 pub mod strategy;

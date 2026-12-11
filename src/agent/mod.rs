@@ -45,7 +45,7 @@ fn attach_cluster_hmac_headers(
         .header(CLUSTER_SIGNATURE_HEADER, sig)
 }
 
-/// 工作节点遥测推送载荷：在标准机会与成交流水之外，携带工作节点独占连接的精简盘口与资金费率镜像。
+/// 工作节点遥测推送载荷：在标准机会与成交流水之外，携带工作节点独占连接的精简盘口、资金费率镜像、信号衰减样本与列式特征库状态。
 #[derive(Debug, serde::Serialize)]
 struct WorkerTelemetryOutbound {
     #[serde(flatten)]
@@ -54,6 +54,10 @@ struct WorkerTelemetryOutbound {
     venue_books: Vec<OrderBookSnapshot>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     venue_funding: Vec<FundingRateTick>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    decay_samples: Vec<outbox::AlphaDecaySample>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    feature_store_status: Option<crate::quant::FeatureStoreStatusSnapshot>,
 }
 
 /// 抽取工作节点当前缓存的 AstralX 实时前 5 档盘口与资金费率，供控制面在不重复占用 API Key 的前提下同步展示。
@@ -171,17 +175,31 @@ pub fn spawn_worker_control_agent(
                     } else {
                         // 1. Flush buffered Outbox fills/opportunities or periodic AstralX top-5 orderbook mirror
                         let has_outbox = !node.outbox.is_empty();
-                        let (venue_books, venue_funding) = if tick_seq.is_multiple_of(2) {
-                            collect_mirrored_astralx_feeds(&node)
-                        } else {
-                            (Vec::new(), Vec::new())
-                        };
-                        if has_outbox || !venue_books.is_empty() || !venue_funding.is_empty() {
+                        let (venue_books, venue_funding, feature_store_status) =
+                            if tick_seq.is_multiple_of(2) {
+                                let (b, f) = collect_mirrored_astralx_feeds(&node);
+                                (b, f, Some(node.feature_store_status()))
+                            } else {
+                                (Vec::new(), Vec::new(), None)
+                            };
+                        if has_outbox
+                            || !venue_books.is_empty()
+                            || !venue_funding.is_empty()
+                            || feature_store_status.is_some()
+                        {
                             let (batch_opps, batch_execs) = if has_outbox {
                                 node.outbox.pending_batch()
                             } else {
                                 (Vec::new(), Vec::new())
                             };
+                            let decay_samples = if has_outbox {
+                                node.outbox.pending_decay_samples()
+                            } else {
+                                Vec::new()
+                            };
+                            let sent_opps = batch_opps.len();
+                            let sent_execs = batch_execs.len();
+                            let sent_decays = decay_samples.len();
                             let tel_req = WorkerTelemetryOutbound {
                                 base: WorkerTelemetryPushRequest {
                                     node_id: cfg.node_id.clone(),
@@ -198,6 +216,8 @@ pub fn spawn_worker_control_agent(
                                 },
                                 venue_books,
                                 venue_funding,
+                                decay_samples,
+                                feature_store_status,
                             };
 
                             if let Ok(resp) = attach_cluster_hmac_headers(
@@ -213,7 +233,11 @@ pub fn spawn_worker_control_agent(
                                 if let Ok(ack) = resp.json::<WorkerTelemetryAckResponse>().await {
                                     if ack.ok {
                                         if has_outbox {
-                                            node.outbox.clear_flushed();
+                                            node.outbox.clear_flushed_counts(
+                                                sent_opps,
+                                                sent_execs,
+                                                sent_decays,
+                                            );
                                         }
                                     } else if ack.stale_lease_fenced {
                                         warn!(

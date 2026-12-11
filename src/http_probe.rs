@@ -67,6 +67,7 @@ async fn worker_health(State(st): State<WorkerHttpState>) -> impl IntoResponse {
         "rollbacks_total": st.node.rollbacks_total(),
         "realized_pnl_usd": st.node.cumulative_pnl_usd(),
         "outbox_buffered": st.node.outbox.len(),
+        "feature_store": st.node.feature_store_status(),
         "host_performance": st.node.observability.sample_host_perf(),
         "pipeline_performance": {
             "max_strategy_eval_us": max_eval_us,
