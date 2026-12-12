@@ -32,9 +32,17 @@ pub struct AlphaDecaySample {
     pub timestamp_ms: i64,
 }
 
+/// 同一次加锁读取的待发送快照，归属随回报一起确认出队。
+#[derive(Default)]
+pub struct PendingBatch {
+    pub opportunities: Vec<ArbitrageOpportunity>,
+    pub executions: Vec<ExecutionReport>,
+    pub execution_owners: std::collections::HashMap<Uuid, String>,
+}
+
 struct OutboxInner {
     opps: VecDeque<ArbitrageOpportunity>,
-    execs: VecDeque<ExecutionReport>,
+    execs: VecDeque<(ExecutionReport, Option<String>)>,
     decays: VecDeque<AlphaDecaySample>,
     seen_opps: HashSet<Uuid>,
     seen_execs: HashSet<Uuid>,
@@ -76,14 +84,14 @@ impl ResilientOutbox {
         true
     }
 
-    /// 将执行回报去重写入待上报队列。
-    pub fn enqueue_execution(&self, exec: ExecutionReport) {
+    /// 将回报和实际执行租约一起去重入队，重试时保持原始归属。
+    pub fn enqueue_execution(&self, exec: ExecutionReport, instance: Option<&str>) {
         let mut g = self.inner.lock();
         if g.seen_execs.insert(exec.execution_id) {
             if g.execs.len() >= g.max_capacity {
                 g.execs.pop_front();
             }
-            g.execs.push_back(exec);
+            g.execs.push_back((exec, instance.map(str::to_owned)));
         }
     }
 
@@ -96,13 +104,20 @@ impl ResilientOutbox {
         g.decays.push_back(sample);
     }
 
-    /// 获取当前待上报的套利机会与执行回报快照。
-    pub fn pending_batch(&self) -> (Vec<ArbitrageOpportunity>, Vec<ExecutionReport>) {
+    /// 获取待上报的机会、执行回报及按执行编号关联的策略实例。
+    pub fn pending_batch(&self) -> PendingBatch {
         let g = self.inner.lock();
-        (
-            g.opps.iter().cloned().collect(),
-            g.execs.iter().cloned().collect(),
-        )
+        let mut batch = PendingBatch {
+            opportunities: g.opps.iter().cloned().collect(),
+            ..Default::default()
+        };
+        for (report, owner) in &g.execs {
+            batch.executions.push(report.clone());
+            if let Some(id) = owner {
+                batch.execution_owners.insert(report.execution_id, id.clone());
+            }
+        }
+        batch
     }
 
     /// 获取当前待上报的原位信号衰减样本快照。
@@ -393,4 +408,29 @@ fn measure_dual_taker_net_bps(store: &MarketStore, opp: &ArbitrageOpportunity) -
     }
     let gross_bps = ((s_bid - b_ask) / b_ask) * BPS_SCALE;
     Some(gross_bps - opp.estimated_fees_bps)
+}
+
+#[cfg(test)]
+mod attribution_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// 同一成交重试时保留首次入队的实例，确认后一起移除。
+    #[test]
+    fn retry_retains_original_execution_owner() {
+        let id = Uuid::new_v4();
+        let report: ExecutionReport = serde_json::from_value(json!({
+            "execution_id": id, "opportunity_id": Uuid::new_v4(), "strategy": "funding_rate",
+            "summary": "", "status": "filled", "notional_usd": "1", "expected_profit_usd": "0",
+            "realized_pnl_usd": "0", "total_fees_usd": "0", "leg_results": [], "rollback_results": [],
+            "total_latency_us": 1, "timestamp_ms": 1, "notes": ""
+        })).unwrap();
+        let outbox = ResilientOutbox::new(32);
+        outbox.enqueue_execution(report.clone(), Some("first"));
+        outbox.enqueue_execution(report, Some("other"));
+        assert_eq!(outbox.pending_batch().executions.len(), 1);
+        assert_eq!(outbox.pending_batch().execution_owners[&id], "first");
+        outbox.clear_flushed_counts(0, 1, 0);
+        assert!(outbox.pending_batch().execution_owners.is_empty());
+    }
 }

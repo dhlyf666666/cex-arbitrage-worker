@@ -190,6 +190,7 @@ fn attach_cluster_hmac_headers(
 struct WorkerTelemetryOutbound {
     #[serde(flatten)]
     base: WorkerTelemetryPushRequest,
+    execution_owners: HashMap<uuid::Uuid, String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     venue_books: Vec<OrderBookSnapshot>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -376,10 +377,10 @@ async fn flush_worker_telemetry_step(
     {
         return false;
     }
-    let (batch_opps, batch_execs) = if has_outbox {
+    let batch = if has_outbox {
         node.outbox.pending_batch()
     } else {
-        (Vec::new(), Vec::new())
+        outbox::PendingBatch::default()
     };
     let decay_samples = if has_outbox {
         node.outbox.pending_decay_samples()
@@ -387,13 +388,14 @@ async fn flush_worker_telemetry_step(
         Vec::new()
     };
     let (sent_opps, sent_execs, sent_decays) =
-        (batch_opps.len(), batch_execs.len(), decay_samples.len());
+        (batch.opportunities.len(), batch.executions.len(), decay_samples.len());
     let tel_req = WorkerTelemetryOutbound {
+        execution_owners: batch.execution_owners,
         base: WorkerTelemetryPushRequest {
             node_id: cfg.node_id.clone(),
             node_lease_epoch: node.fencer.current_epoch(),
-            opportunities: batch_opps,
-            executions: batch_execs,
+            opportunities: batch.opportunities,
+            executions: batch.executions,
             realized_pnl_usd: node.cumulative_pnl_usd(),
             current_exposure_usd: node.portfolio.total_perp_exposure_usd(&node.store).round_dp(2),
             processed_ticks_total: node.processed_ticks_total(),

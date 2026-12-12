@@ -872,7 +872,7 @@ impl WorkerExecutionNode {
         }
         if report.status != ExecutionStatus::RejectedByRisk {
             self.oms.record_execution_attribution(&report);
-            self.outbox.enqueue_execution(report);
+            self.outbox.enqueue_execution(report, matched_live_id);
         }
     }
 
