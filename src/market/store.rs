@@ -28,7 +28,7 @@ pub struct BboUpdate<'a> {
 }
 
 const MAX_MERGED_DEPTH_LEVELS: usize = 5;
-const MAX_FRESH_BOOK_AGE_MS: i64 = 12_000;
+pub(super) const MAX_FRESH_BOOK_AGE_MS: i64 = 12_000;
 /// 一线锚定所核心高流动性币对（BTC/ETH/SOL/BNB/XRP/DOGE）实盘最大允许盘口年龄（毫秒）。
 pub const LIVE_ANCHOR_CORE_MAX_STALENESS_MS: i64 = 450;
 /// 一线锚定所长尾币对实盘最大允许盘口年龄（毫秒）。

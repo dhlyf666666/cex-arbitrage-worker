@@ -8,6 +8,7 @@ pub mod rtt_prober;
 pub mod simulator;
 pub mod store;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::TcpStream;
@@ -103,9 +104,11 @@ fn filter_worker_venue_pairs(
     }
 }
 
+/// 按当前租约生成订阅任务，所有代次共用同一份 AstralX 握手状态。
 fn launch_native_ws_generation(
     config: &SystemConfig,
     ctx: &WorkerMarketFeedContext,
+    astralx: &Arc<astralx::AstralxFeed>,
     gen_shutdown: &watch::Receiver<bool>,
 ) -> Vec<JoinHandle<()>> {
     let mut handles = Vec::new();
@@ -138,7 +141,13 @@ fn launch_native_ws_generation(
         spawn_sharded_bybit_feeds(config, ctx, &perp_candidates, gen_shutdown, &mut handles);
     }
     if config.exchanges.astralx.enabled {
-        spawn_sharded_astralx_feeds(config, ctx, &perp_candidates, gen_shutdown, &mut handles);
+        spawn_sharded_astralx_feeds(
+            config,
+            astralx,
+            &perp_candidates,
+            gen_shutdown,
+            &mut handles,
+        );
     }
     if config.exchanges.hotcoin.enabled {
         spawn_sharded_hotcoin_feeds(config, ctx, &perp_candidates, gen_shutdown, &mut handles);
@@ -274,44 +283,29 @@ fn spawn_sharded_bybit_feeds(
     }
 }
 
-/// 启动 AstralX 现货与永续单连接行情通道（单 API Key 仅维持 1 条现货 + 1 条永续连接，避免多连接同 Key 互踢与 429 限流）。
+/// 现货与永续都只订阅 USDT 交易对，各自按上架目录过滤后启动一条连接。
 fn spawn_sharded_astralx_feeds(
     config: &SystemConfig,
-    ctx: &WorkerMarketFeedContext,
-    perp_candidates: &[String],
+    feed: &Arc<astralx::AstralxFeed>,
+    usdt_symbols: &[String],
     gen_shutdown: &watch::Receiver<bool>,
     handles: &mut Vec<JoinHandle<()>>,
 ) {
-    let cat_ref = ctx.catalog.as_ref();
-    let spot_s = filter_worker_venue_pairs(
-        cat_ref,
-        ExchangeId::Astralx,
-        &config.symbols,
-        InstrumentType::Spot,
-    );
-    let perp_s = filter_worker_venue_pairs(
-        cat_ref,
-        ExchangeId::Astralx,
-        perp_candidates,
-        InstrumentType::Perp,
-    );
-    if !spot_s.is_empty() {
+    for instrument in [InstrumentType::Spot, InstrumentType::Perp] {
+        let symbols = filter_worker_venue_pairs(
+            feed.catalog.as_ref(),
+            ExchangeId::Astralx,
+            usdt_symbols,
+            instrument,
+        );
+        if symbols.is_empty() {
+            continue;
+        }
         handles.push(tokio::spawn(astralx::run_astralx_feed(
             config.exchanges.astralx.clone(),
-            spot_s,
-            InstrumentType::Spot,
-            ctx.store.clone(),
-            ctx.vault.clone(),
-            gen_shutdown.clone(),
-        )));
-    }
-    if !perp_s.is_empty() {
-        handles.push(tokio::spawn(astralx::run_astralx_feed(
-            config.exchanges.astralx.clone(),
-            perp_s,
-            InstrumentType::Perp,
-            ctx.store.clone(),
-            ctx.vault.clone(),
+            symbols,
+            instrument,
+            feed.clone(),
             gen_shutdown.clone(),
         )));
     }
@@ -392,6 +386,12 @@ pub fn spawn_market_feeds(
     let mut parent_sd = shutdown.clone();
 
     handles.push(tokio::spawn(async move {
+        // 订阅任务会随租约变动被取消，冷却截止时间与本地盘口序号必须跨代保留。
+        let astralx = Arc::new(astralx::AstralxFeed::new(
+            sup_ctx.store.clone(),
+            sup_ctx.vault.clone(),
+            sup_ctx.catalog.clone(),
+        ));
         let initial = sup_ctx.config_mgr.get();
         let mut active_mode = initial.feed_mode;
         let mut active_symbols = initial.symbols.clone();
@@ -401,7 +401,7 @@ pub fn spawn_market_feeds(
         let mut active_cat_epoch = sup_ctx.catalog.as_ref().map_or(0, |c| c.epoch());
 
         let (mut gen_tx, gen_rx) = watch::channel(false);
-        let mut gen_handles = launch_native_ws_generation(&initial, &sup_ctx, &gen_rx);
+        let mut gen_handles = launch_native_ws_generation(&initial, &sup_ctx, &astralx, &gen_rx);
 
         let mut watcher = tokio::time::interval(Duration::from_secs(2));
         watcher.tick().await;
@@ -439,7 +439,7 @@ pub fn spawn_market_feeds(
                         active_cat_epoch = latest_epoch;
                         let (next_tx, next_rx) = watch::channel(false);
                         gen_tx = next_tx;
-                        gen_handles = launch_native_ws_generation(&latest, &sup_ctx, &next_rx);
+                        gen_handles = launch_native_ws_generation(&latest, &sup_ctx, &astralx, &next_rx);
                     } else {
                         active_cat_epoch = latest_epoch;
                     }
