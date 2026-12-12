@@ -599,7 +599,7 @@ impl LiveRestExecutor {
                 ts
             ),
             (OrderType::IocLimit, Some(px)) => format!(
-                "symbol={}&side={}&type=LIMIT&timeInForce=IOC&quantity={}&price={}&newClientOrderId={}&recvWindow=5000&timestamp={}",
+                "symbol={}&side={}&type=LIMIT&timeInForce=IOC&quantity={}&price={}&newClientOrderId={}&newOrderRespType=RESULT&recvWindow=5000&timestamp={}",
                 symbol,
                 req.side.as_upper(),
                 req.quantity.normalize(),
@@ -608,7 +608,7 @@ impl LiveRestExecutor {
                 ts
             ),
             _ => format!(
-                "symbol={}&side={}&type=MARKET&quantity={}&newClientOrderId={}&recvWindow=5000&timestamp={}",
+                "symbol={}&side={}&type=MARKET&quantity={}&newClientOrderId={}&newOrderRespType=RESULT&recvWindow=5000&timestamp={}",
                 symbol,
                 req.side.as_upper(),
                 req.quantity.normalize(),
@@ -647,12 +647,17 @@ impl LiveRestExecutor {
         }
         let quote_qty = resp["cummulativeQuoteQty"]
             .as_str()
+            .or_else(|| resp["cumQuote"].as_str())
             .and_then(|s| Decimal::from_str(s).ok())
             .unwrap_or(Decimal::ZERO);
         let avg_price = if executed_qty > Decimal::ZERO && quote_qty > Decimal::ZERO {
             quote_qty / executed_qty
         } else {
-            req.limit_price.unwrap_or(Decimal::ZERO)
+            resp["avgPrice"]
+                .as_str()
+                .and_then(|s| Decimal::from_str(s).ok())
+                .filter(|p| *p > Decimal::ZERO)
+                .unwrap_or_else(|| req.limit_price.unwrap_or(Decimal::ZERO))
         };
 
         Ok((order_id, executed_qty, avg_price))

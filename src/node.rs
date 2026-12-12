@@ -9,7 +9,7 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::agent::lease_fencer::LeaseFencer;
 use crate::agent::outbox::{spawn_worker_decay_probe, ResilientOutbox};
@@ -128,7 +128,8 @@ pub fn lease_matches_opportunity(
         return false;
     }
 
-    opp.strategy == StrategyKind::FundingRate || opp.net_edge_bps >= lease.min_net_spread_bps
+    // 所有策略（含 FundingRate）均严格校验租约配置的最小净利门槛，防止极薄费率差绕过门槛进场
+    opp.net_edge_bps >= lease.min_net_spread_bps
 }
 
 /// High-Frequency Multi-Shard Execution Node (`arb-worker`).
@@ -480,8 +481,13 @@ impl WorkerExecutionNode {
             return;
         }
 
-        for mut opp in opps.into_iter().take(2) {
-            if let Some(ref leases) = active_leases_opt {
+        // 遍历全部候选信号并优先匹配实盘租约，避免同 tick 中多个影子观察信号占满前 2 个名额导致实盘信号被丢弃
+        let mut live_exec_attempts: usize = 0;
+        for mut opp in opps {
+            if live_exec_attempts >= 2 {
+                break;
+            }
+            let matched_live_id: Option<String> = if let Some(ref leases) = active_leases_opt {
                 let live_lease = leases.iter().find(|l| {
                     lease_matches_opportunity(l, &opp)
                         && matches!(l.stage_key.as_str(), "canary_live" | "production_live")
@@ -510,29 +516,81 @@ impl WorkerExecutionNode {
                         leg.quantity = (leg.quantity * scale).round_dp(6);
                     }
                 }
-            }
+                Some(lease.instance_id.clone())
+            } else {
+                None
+            };
 
+            let live_tag = matched_live_id.as_deref().unwrap_or("unleased");
+            // 实盘安全保护：禁止将链上高延迟交易所（Hyperliquid ~600ms）作为 Maker 被动挂单腿，避免被快所（Binance）持续逆向选择（毒流）反杀
+            if cfg.execution_mode == crate::config::ExecutionMode::Live
+                && opp.route_key.starts_with("maker_taker:")
+                && opp
+                    .legs
+                    .first()
+                    .is_some_and(|l| l.exchange == crate::types::ExchangeId::Hyperliquid)
+            {
+                warn!(
+                    instance = live_tag,
+                    route = %opp.route_key,
+                    net_edge_bps = %opp.net_edge_bps,
+                    "实盘信号被拦截：Hyperliquid 链上回报延迟高，禁止作为 Maker 被动挂单腿防逆向选择亏损"
+                );
+                continue;
+            }
             let is_lifecycle_pos = opp.strategy == StrategyKind::FundingRate
                 || opp.route_key.starts_with("basis_mr:");
             if is_lifecycle_pos && self.position_mgr.has_open_opportunity_position(&opp) {
+                warn!(
+                    instance = live_tag,
+                    route = %opp.route_key,
+                    net_edge_bps = %opp.net_edge_bps,
+                    "实盘信号被拦截：该币对已存在持仓（防重复开仓）"
+                );
                 continue;
             }
             if self.quant_engine.is_adverse_for_arbitrage(&opp, now_ms) {
+                warn!(
+                    instance = live_tag,
+                    route = %opp.route_key,
+                    net_edge_bps = %opp.net_edge_bps,
+                    "实盘信号被拦截：GBDT 毒流保护判定逆向行情"
+                );
                 continue;
             }
-            if self
+            if let Err(reason) = self
                 .risk_engine
                 .validate_opportunity(&opp, &self.store, &self.portfolio, now_ms)
-                .is_err()
             {
+                warn!(
+                    instance = live_tag,
+                    route = %opp.route_key,
+                    net_edge_bps = %opp.net_edge_bps,
+                    reason = %reason,
+                    "实盘信号被风控引擎拦截"
+                );
                 continue;
             }
             if cfg.execution_mode == crate::config::ExecutionMode::Live
                 && !self.live_executor.align_live_opportunity_lots(&mut opp).await
             {
+                warn!(
+                    instance = live_tag,
+                    route = %opp.route_key,
+                    notional_usd = %opp.notional_usd,
+                    "实盘信号被拦截：双边最小下单步长或最小名义金额对齐失败"
+                );
                 continue;
             }
 
+            live_exec_attempts += 1;
+            info!(
+                instance = live_tag,
+                route = %opp.route_key,
+                net_edge_bps = %opp.net_edge_bps,
+                notional_usd = %opp.notional_usd,
+                "实盘信号通过全部门禁，开始下发真实订单"
+            );
             let report = self.coordinator.execute_opportunity(&opp).await;
             match report.status {
                 ExecutionStatus::Filled => {

@@ -282,7 +282,9 @@ impl FundingRateStrategy {
         let long_px_usdt = long_buy.avg_price * long_fx;
         let short_px_usdt = short_sell.avg_price * short_fx;
         let entry_spread_bps = ((short_px_usdt - long_px_usdt) / long_px_usdt) * dec!(10000);
-        if entry_spread_bps < -ctx.cfg.max_adverse_basis_bps
+        // 严格限制跨所费率套利的进场逆向基差上限（最多允许 -3 bps），避免市价建仓瞬间吃掉 20~30 bps 负基差导致数天无法回本
+        let max_cross_adverse_basis_bps = ctx.cfg.max_adverse_basis_bps.min(dec!(3.0));
+        if entry_spread_bps < -max_cross_adverse_basis_bps
             || entry_spread_bps.abs() > MAX_RATIONAL_FUNDING_BASIS_BPS
         {
             return None;
@@ -295,11 +297,13 @@ impl FundingRateStrategy {
         } else {
             Decimal::ZERO
         };
-        let entry_fees_bps = ctx.exchanges.get(long_ex).perp_taker_fee_bps
-            + ctx.exchanges.get(short_ex).perp_taker_fee_bps
+        // 按完整开平仓双程（2x）Taker 手续费核算净利，避免仅扣单程手续费导致进场即亏损
+        let round_trip_fees_bps = (ctx.exchanges.get(long_ex).perp_taker_fee_bps
+            + ctx.exchanges.get(short_ex).perp_taker_fee_bps)
+            * dec!(2)
             + fx_cushion_bps;
         let gross_edge_bps = expected_carry_48h_bps + entry_spread_bps;
-        let net_edge_bps = gross_edge_bps - entry_fees_bps;
+        let net_edge_bps = gross_edge_bps - round_trip_fees_bps;
         if net_edge_bps < dec!(1.5) {
             return None;
         }
@@ -335,7 +339,7 @@ impl FundingRateStrategy {
                 diff_apr_pct
             ),
             gross_edge_bps: gross_edge_bps.round_dp(2),
-            estimated_fees_bps: entry_fees_bps.round_dp(2),
+            estimated_fees_bps: round_trip_fees_bps.round_dp(2),
             net_edge_bps: net_edge_bps.round_dp(2),
             notional_usd: actual_notional,
             expected_profit_usd,

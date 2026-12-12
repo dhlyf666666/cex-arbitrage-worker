@@ -397,6 +397,9 @@ impl ExecutionCoordinator {
             -total_fees
         };
         let (status, note) = if rb_ok {
+            if let Some(err) = res1.error.as_deref() {
+                self.risk.record_venue_auth_failure(res1.exchange, err);
+            }
             self.risk
                 .record_execution_failure("Anchor hedge failed after Maker fill; rolled back");
             (
@@ -521,6 +524,10 @@ impl ExecutionCoordinator {
             rollback_results.push(rb_res);
 
             if rb_ok {
+                if let Some(err) = failed_res.error.as_deref() {
+                    self.risk
+                        .record_venue_auth_failure(failed_res.exchange, err);
+                }
                 self.risk
                     .record_execution_failure("Single-leg failure rolled back");
                 return ExecutionReport {
@@ -568,6 +575,13 @@ impl ExecutionCoordinator {
             }
         }
 
+        for res in &leg_results {
+            if !res.success {
+                if let Some(err) = res.error.as_deref() {
+                    self.risk.record_venue_auth_failure(res.exchange, err);
+                }
+            }
+        }
         self.risk.record_execution_failure("Both legs rejected");
         ExecutionReport {
             execution_id: exec_id,

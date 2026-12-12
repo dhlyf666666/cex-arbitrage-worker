@@ -720,6 +720,8 @@ pub fn build_binance_ws_order_frame(
     let mut sorted = BTreeMap::new();
     sorted.insert("apiKey", api_key.to_string());
     sorted.insert("newClientOrderId", req.client_order_id.clone());
+    // 显式要求返回 RESULT（含真实 executedQty / avgPrice），避免 Binance U 本位合约默认 ACK 返回 status=NEW & executedQty=0 被误判为零成交触发单腿回滚
+    sorted.insert("newOrderRespType", "RESULT".to_string());
     sorted.insert("quantity", qty_str);
     sorted.insert("recvWindow", WS_RECV_WINDOW_MS.to_string());
     sorted.insert("side", side_str);

@@ -8,6 +8,10 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tracing::error;
+
+/// 交易所返回 401 / -2015 等确定性鉴权或 IP 白名单拒绝后的自动冷却时长（5 分钟），避免单腿反复成交回滚白亏手续费。
+const AUTH_ERROR_COOLDOWN_MS: i64 = 300_000;
 
 use crate::catalog::InstrumentCatalog;
 use crate::config::{ExecutionMode, RiskConfig, SystemConfig};
@@ -137,6 +141,7 @@ struct RiskState {
     consecutive_failures: u32,
     route_last_exec_ms: HashMap<String, i64>,
     isolated_venues: BTreeSet<ExchangeId>,
+    auth_cooldown_until_ms: HashMap<ExchangeId, i64>,
     current_volatility_bps_per_sec: Decimal,
     total_rejected_count: u64,
     recent_rejections: VecDeque<RiskEventLog>,
@@ -169,6 +174,7 @@ impl RiskEngine {
                 consecutive_failures: 0,
                 route_last_exec_ms: HashMap::new(),
                 isolated_venues: BTreeSet::new(),
+                auth_cooldown_until_ms: HashMap::new(),
                 current_volatility_bps_per_sec: dec!(4.2),
                 total_rejected_count: 0,
                 recent_rejections: VecDeque::with_capacity(64),
@@ -268,13 +274,19 @@ impl RiskEngine {
         res
     }
 
+    /// 仅校验头部主流交易所（Binance / OKX / Bybit）的稳定币现货盘口锚定状态，避免小所（Hotcoin / AstralX）流动性枯竭或异常挂单（如 1.05）误触发全局黑天鹅熔断。
     fn check_stablecoin_pegs(
         &self,
         store: &MarketStore,
         max_depeg_bps: Decimal,
     ) -> Result<(), RiskRejectionReason> {
+        const PEG_ANCHOR_EXCHANGES: [ExchangeId; 3] = [
+            ExchangeId::Binance,
+            ExchangeId::Okx,
+            ExchangeId::Bybit,
+        ];
         for pair in ["USDC/USDT", "FDUSD/USDT"] {
-            for ex in ExchangeId::ALL {
+            for ex in PEG_ANCHOR_EXCHANGES {
                 if let Some(book) = store.get_book(ex, pair, InstrumentType::Spot) {
                     if let Some(mid) = book.mid_price() {
                         let dev_bps = ((mid - dec!(1)).abs() * dec!(10000)).round_dp(2);
@@ -315,10 +327,19 @@ impl RiskEngine {
                 ));
             }
 
-            // Shield 4: Per-Venue Isolation check
+            // Shield 4: Per-Venue Isolation & Auth/Whitelist Cooldown check
             for leg in &opp.legs {
                 if guard.isolated_venues.contains(&leg.exchange) {
                     return Err(RiskRejectionReason::VenueIsolated(leg.exchange.to_string()));
+                }
+                if let Some(&until_ms) = guard.auth_cooldown_until_ms.get(&leg.exchange) {
+                    if now_ms < until_ms {
+                        let rem_secs = (until_ms - now_ms) / 1000;
+                        return Err(RiskRejectionReason::VenueIsolated(format!(
+                            "{} auth/whitelist cooldown ({}s left)",
+                            leg.exchange, rem_secs
+                        )));
+                    }
                 }
             }
 
@@ -608,11 +629,37 @@ impl RiskEngine {
         guard.circuit_breaker_reason = Some(reason.into());
     }
 
+    /// 检测到交易所返回 401 / -2015 / Unauthorized 等鉴权或 IP 白名单拒绝错误时，自动隔离该交易所 5 分钟，防止单腿反复成交回滚亏手续费。
+    pub fn record_venue_auth_failure(&self, exchange: ExchangeId, err_msg: &str) {
+        let lower = err_msg.to_lowercase();
+        let is_auth_err = lower.contains("-2015")
+            || lower.contains("401 unauthorized")
+            || lower.contains("\"status\":401")
+            || lower.contains("invalid api-key")
+            || lower.contains("invalid signature")
+            || lower.contains("403 forbidden");
+        if !is_auth_err {
+            return;
+        }
+        let until_ms = Utc::now().timestamp_millis() + AUTH_ERROR_COOLDOWN_MS;
+        self.state
+            .lock()
+            .auth_cooldown_until_ms
+            .insert(exchange, until_ms);
+        error!(
+            exchange = %exchange,
+            cooldown_secs = AUTH_ERROR_COOLDOWN_MS / 1000,
+            error = %err_msg,
+            "触发交易所鉴权/白名单自动熔断：已暂停该交易所实盘下单，避免单腿回滚持续亏损手续费"
+        );
+    }
+
     pub fn reset_circuit_breaker(&self) {
         let mut guard = self.state.lock();
         guard.circuit_breaker_active = false;
         guard.circuit_breaker_reason = None;
         guard.consecutive_failures = 0;
+        guard.auth_cooldown_until_ms.clear();
     }
 
     pub fn is_circuit_breaker_active(&self) -> bool {
