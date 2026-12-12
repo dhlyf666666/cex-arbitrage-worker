@@ -148,14 +148,114 @@ impl PositionManager {
         let Some(leg0) = opp.legs.first() else {
             return false;
         };
-        let short_ex = opp.legs.get(1).map_or(leg0.exchange, |l| l.exchange);
-        self.positions.read().iter().any(|p| {
-            p.status == PositionStatus::Open
-                && p.symbol == leg0.symbol
-                && p.exchange == leg0.exchange
-                && p.short_venue() == short_ex
-                && p.long_instrument == leg0.instrument
-        })
+        self.positions
+            .read()
+            .iter()
+            .any(|p| p.status == PositionStatus::Open && p.symbol == leg0.symbol)
+    }
+
+    /// 根据控制面同步的交易所真实合约持仓自动重建重启前的跨所对冲持仓，并归档外部已平空的持仓记录。
+    pub fn reconcile_from_live_perp_positions(
+        &self,
+        positions: &[(ExchangeId, String, Decimal)],
+        store: &MarketStore,
+    ) {
+        let now_ms = Utc::now().timestamp_millis();
+        let mut by_sym: HashMap<String, Vec<(ExchangeId, Decimal)>> = HashMap::new();
+        for (ex, sym, qty) in positions {
+            if !qty.is_zero() {
+                by_sym.entry(sym.clone()).or_default().push((*ex, *qty));
+            }
+        }
+
+        let mut guard = self.positions.write();
+        for pos in guard.iter_mut() {
+            if pos.status != PositionStatus::Open || pos.long_instrument != InstrumentType::Perp {
+                continue;
+            }
+            let legs = by_sym.get(&pos.symbol);
+            let has_long = legs.is_some_and(|v| {
+                v.iter()
+                    .any(|(e, q)| *e == pos.exchange && *q > Decimal::ZERO)
+            });
+            let has_short = legs.is_some_and(|v| {
+                v.iter()
+                    .any(|(e, q)| *e == pos.short_venue() && *q < Decimal::ZERO)
+            });
+            if !has_long && !has_short {
+                pos.status = PositionStatus::Closed;
+                pos.closed_at_ms = Some(now_ms);
+                pos.close_reason = Some("Position closed externally on exchange".to_string());
+            }
+        }
+
+        for (sym, legs) in &by_sym {
+            if guard
+                .iter()
+                .any(|p| p.status == PositionStatus::Open && &p.symbol == sym)
+            {
+                continue;
+            }
+            let Some(&(long_ex, long_qty)) = legs.iter().find(|(_, q)| *q > Decimal::ZERO) else {
+                continue;
+            };
+            let Some(&(short_ex, short_qty)) = legs
+                .iter()
+                .find(|(e, q)| *e != long_ex && *q < Decimal::ZERO)
+            else {
+                continue;
+            };
+            let hedged_qty = long_qty.min(short_qty.abs()).round_dp(6);
+            if hedged_qty <= Decimal::ZERO {
+                continue;
+            }
+            let long_px = store
+                .get_book(long_ex, sym, InstrumentType::Perp)
+                .and_then(|b| b.mid_price())
+                .unwrap_or(dec!(1));
+            let short_px = store
+                .get_book(short_ex, sym, InstrumentType::Perp)
+                .and_then(|b| b.mid_price())
+                .unwrap_or(long_px);
+            let long_hrs = store.funding_interval_hours(long_ex, sym).max(1);
+            let short_hrs = store.funding_interval_hours(short_ex, sym).max(1);
+            guard.insert(
+                0,
+                HedgedPosition {
+                    id: Uuid::new_v4(),
+                    exchange: long_ex,
+                    short_exchange: Some(short_ex),
+                    long_instrument: InstrumentType::Perp,
+                    position_archetype: "cross_perp_funding".to_string(),
+                    target_exit_basis_bps: None,
+                    symbol: sym.clone(),
+                    status: PositionStatus::Open,
+                    base_qty: hedged_qty,
+                    notional_usd: (hedged_qty * long_px).round_dp(2),
+                    entry_spot_price: long_px,
+                    entry_perp_price: short_px,
+                    entry_basis_bps: Decimal::ZERO,
+                    current_spot_price: long_px,
+                    current_perp_price: short_px,
+                    current_basis_bps: Decimal::ZERO,
+                    current_apr_pct: Decimal::ZERO,
+                    leverage: dec!(3.0),
+                    margin_ratio_pct: dec!(18.5),
+                    distance_to_liq_pct: dec!(31.5),
+                    adl_lights: 2,
+                    breakeven_days: dec!(1.5),
+                    funding_interval_hours: long_hrs.min(short_hrs),
+                    unrealized_basis_pnl_usd: Decimal::ZERO,
+                    accrued_funding_usd: Decimal::ZERO,
+                    funding_settlements_count: 0,
+                    total_fees_usd: Decimal::ZERO,
+                    net_pnl_usd: Decimal::ZERO,
+                    opened_at_ms: now_ms - 60_000,
+                    closed_at_ms: None,
+                    close_reason: None,
+                },
+            );
+        }
     }
 
     /// 统一记录同所期现 (`funding:`)、跨所双永续吃息 (`cross_funding:`) 及跨所基差均值回归 (`basis_mr:`) 对冲持仓。

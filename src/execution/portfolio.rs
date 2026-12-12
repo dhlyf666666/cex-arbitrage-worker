@@ -88,6 +88,57 @@ impl AccountPortfolio {
         self.inner.write().perp_positions.clear();
     }
 
+    /// 用控制面同步的交易所真实永续合约净头寸快照覆盖本地持仓视图，保障重启后防重复开仓与配额计算精确一致。
+    pub fn sync_live_perp_positions(&self, positions: &[(ExchangeId, String, Decimal)]) {
+        let mut guard = self.inner.write();
+        guard.perp_positions.clear();
+        for (ex, sym, qty) in positions {
+            if !qty.is_zero() {
+                guard.perp_positions.insert((*ex, sym.clone()), *qty);
+            }
+        }
+    }
+
+    /// 计算指定策略租约绑定交易所与监控币对范围内的单边对冲已占用持仓名义金额（每币对取 `max(多头名义, 空头名义)`）。
+    pub fn single_side_perp_exposure_for_scope(
+        &self,
+        allowed_exchanges: &[ExchangeId],
+        symbols: &[String],
+        store: &MarketStore,
+    ) -> Decimal {
+        let guard = self.inner.read();
+        let mut per_sym: HashMap<&str, (Decimal, Decimal)> = HashMap::new();
+        for ((ex, sym), &qty) in &guard.perp_positions {
+            if qty.is_zero() {
+                continue;
+            }
+            if !allowed_exchanges.is_empty() && !allowed_exchanges.contains(ex) {
+                continue;
+            }
+            if !symbols.is_empty() && !symbols.contains(sym) {
+                continue;
+            }
+            let px = store
+                .get_book(*ex, sym, InstrumentType::Perp)
+                .and_then(|b| b.mid_price())
+                .or_else(|| split_symbol(sym).and_then(|(base, _)| store.estimate_usd_price(base)))
+                .unwrap_or(Decimal::ZERO);
+            let leg_usd = qty.abs() * px;
+            let entry = per_sym
+                .entry(sym.as_str())
+                .or_insert((Decimal::ZERO, Decimal::ZERO));
+            if qty > Decimal::ZERO {
+                entry.0 += leg_usd;
+            } else {
+                entry.1 += leg_usd;
+            }
+        }
+        per_sym
+            .values()
+            .map(|(long_usd, short_usd)| (*long_usd).max(*short_usd))
+            .sum()
+    }
+
     pub fn total_perp_exposure_usd(&self, store: &MarketStore) -> Decimal {
         let guard = self.inner.read();
         let mut total = Decimal::ZERO;

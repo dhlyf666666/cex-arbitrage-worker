@@ -658,8 +658,8 @@ fn parse_ws_order_fill(req: &OrderRequest, val: &Value) -> Result<(String, Decim
                 None if req.order_type == OrderType::PostOnly => Decimal::ZERO,
                 None => req.quantity,
             };
-            if req.order_type == OrderType::IocLimit && exec_qty <= Decimal::ZERO {
-                return Err(anyhow!("Binance WS IOC order expired with zero fill"));
+            if req.order_type != OrderType::PostOnly && exec_qty <= Decimal::ZERO {
+                return Err(anyhow!("Binance WS Taker order expired or returned zero fill"));
             }
             let quote_qty = res["cummulativeQuoteQty"]
                 .as_str()
@@ -723,6 +723,9 @@ pub fn build_binance_ws_order_frame(
     // 显式要求返回 RESULT（含真实 executedQty / avgPrice），避免 Binance U 本位合约默认 ACK 返回 status=NEW & executedQty=0 被误判为零成交触发单腿回滚
     sorted.insert("newOrderRespType", "RESULT".to_string());
     sorted.insert("quantity", qty_str);
+    if req.instrument == InstrumentType::Perp && req.is_rollback {
+        sorted.insert("reduceOnly", "true".to_string());
+    }
     sorted.insert("recvWindow", WS_RECV_WINDOW_MS.to_string());
     sorted.insert("side", side_str);
     sorted.insert("symbol", symbol);
@@ -764,6 +767,8 @@ pub fn build_binance_ws_order_frame(
             params.insert(k.to_string(), json!(WS_RECV_WINDOW_MS));
         } else if k == "timestamp" {
             params.insert(k.to_string(), json!(timestamp_ms));
+        } else if k == "reduceOnly" {
+            params.insert(k.to_string(), json!(true));
         } else {
             params.insert(k.to_string(), json!(v));
         }
@@ -819,6 +824,9 @@ pub fn build_okx_ws_order_frame(req_id: &str, req: &OrderRequest) -> Value {
         "side": side,
         "sz": sz_str,
     });
+    if req.instrument == InstrumentType::Perp && req.is_rollback {
+        arg["reduceOnly"] = json!(true);
+    }
     match (
         req.order_type,
         req.limit_price.filter(|p| *p > Decimal::ZERO),
@@ -873,6 +881,9 @@ pub fn build_bybit_ws_order_frame(req_id: &str, req: &OrderRequest, timestamp_ms
         "qty": req.quantity.normalize().to_string(),
         "orderLinkId": req.client_order_id,
     });
+    if req.instrument == InstrumentType::Perp && req.is_rollback {
+        arg["reduceOnly"] = json!(true);
+    }
     match (
         req.order_type,
         req.limit_price.filter(|p| *p > Decimal::ZERO),

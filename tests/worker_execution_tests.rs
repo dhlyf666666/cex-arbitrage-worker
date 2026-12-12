@@ -1740,3 +1740,236 @@ fn test_worker_per_lease_loss_budget_parsing_and_sub_heartbeat_cutoff() {
     node.sync_lease_loss_budgets(rearmed, true);
     assert!(!node.is_lease_loss_budget_exhausted("strat-a-guarded"));
 }
+
+#[test]
+fn test_live_observation_fixes_hl_order_status_capital_cap_restart_rehydration_and_cex_hl_maker_taker()
+{
+    use cex_arbitrage_worker::agent::parse_sync_response_metadata;
+    use cex_arbitrage_worker::execution::live::parse_hyperliquid_order_status_progress;
+    use cex_arbitrage_worker::execution::ws_trade::build_binance_ws_order_frame;
+    use cex_arbitrage_worker::strategy::spatial::SpatialArbitrageStrategy;
+    use cex_arbitrage_worker::types::{OrderRequest, OrderType, Side};
+
+    let now = Utc::now().timestamp_millis();
+
+    // 1. Hyperliquid `unknownOid` & `resting` MUST return 0 filled_qty (never 100% false fill!)
+    let hl_req = OrderRequest {
+        client_order_id: "mkr-etc-1".to_string(),
+        exchange: ExchangeId::Hyperliquid,
+        symbol: "ETC/USDT".to_string(),
+        instrument: InstrumentType::Perp,
+        side: Side::Sell,
+        order_type: OrderType::PostOnly,
+        quantity: dec!(5.41),
+        limit_price: Some(dec!(4.6132)),
+        is_rollback: false,
+    };
+    let unknown_prog = parse_hyperliquid_order_status_progress(
+        &serde_json::json!({ "status": "unknownOid" }),
+        &hl_req,
+        "633054989185",
+        false,
+    );
+    assert_eq!(unknown_prog.filled_qty, Decimal::ZERO);
+    assert!(!unknown_prog.is_terminal);
+
+    let open_prog = parse_hyperliquid_order_status_progress(
+        &serde_json::json!({
+            "status": "order",
+            "order": {
+                "status": "open",
+                "order": { "origSz": "5.41", "sz": "5.41", "limitPx": "4.6132" }
+            }
+        }),
+        &hl_req,
+        "633054989185",
+        false,
+    );
+    assert_eq!(open_prog.filled_qty, Decimal::ZERO);
+    assert!(!open_prog.is_terminal);
+
+    let partial_prog = parse_hyperliquid_order_status_progress(
+        &serde_json::json!({
+            "status": "order",
+            "order": {
+                "status": "open",
+                "order": { "origSz": "5.41", "sz": "2.00", "limitPx": "4.6132" }
+            }
+        }),
+        &hl_req,
+        "633054989185",
+        true,
+    );
+    assert_eq!(partial_prog.filled_qty, dec!(3.41));
+    assert!(partial_prog.is_terminal);
+
+    // 2. Binance Perp rollback WS frame carries reduceOnly=true
+    let rb_req = OrderRequest {
+        client_order_id: "rb-bn-1".to_string(),
+        exchange: ExchangeId::Binance,
+        symbol: "ETC/USDT".to_string(),
+        instrument: InstrumentType::Perp,
+        side: Side::Sell,
+        order_type: OrderType::Market,
+        quantity: dec!(5.41),
+        limit_price: None,
+        is_rollback: true,
+    };
+    let rb_frame = build_binance_ws_order_frame("req-rb", &rb_req, "k", "s", 1752974767000);
+    assert_eq!(rb_frame["params"]["reduceOnly"], serde_json::json!(true));
+
+    // 3. Restart position rehydration + per-strategy allocated_capital_usd ($60) enforcement
+    let raw_sync = serde_json::json!({
+        "ok": true,
+        "node_id": "worker-tyo-prod-01",
+        "status": "online",
+        "config_version": 4,
+        "node_lease_epoch": 2,
+        "lease_expires_at_ms": now + 10_000,
+        "drain_requested": false,
+        "assigned_leases": [{
+            "instance_id": "live-tyo-hl-bn-cross-funding",
+            "strategy_name": "Live Cross Funding",
+            "archetype_key": "cross_perp_funding_arb",
+            "stage_key": "production_live",
+            "assigned_node_id": "worker-tyo-prod-01",
+            "pinned_node_id": null,
+            "placement_policy": "latency_affinity",
+            "primary_venue_affinity": "binance",
+            "lease_epoch": 2,
+            "lease_expires_at_ms": now + 10_000,
+            "symbols": ["ATOM/USDT", "ADA/USDT", "OP/USDT"],
+            "allowed_exchanges": ["binance", "hyperliquid"],
+            "depth_tier_key": "l2_top5",
+            "min_net_spread_bps": "8.0",
+            "order_notional_usd": "25.0",
+            "allocated_capital_usd": "60.0",
+            "enabled": true
+        }],
+        "risk_quota": {
+            "max_order_notional_usd": "500.0",
+            "allocated_exposure_quota_usd": "5000.0",
+            "allocated_drawdown_budget_usd": "200.0",
+            "global_trading_paused": false,
+            "global_kill_switch": false,
+            "global_kill_reason": null
+        },
+        "runtime_config": {
+            "execution_mode": "live",
+            "feed_mode": "live",
+            "spatial_min_net_spread_bps": "5.0",
+            "spatial_target_notional_usd": "25.0",
+            "spatial_slippage_buffer_bps": "1.0",
+            "enable_maker_taker": true,
+            "enable_perp_basis": true,
+            "funding_min_rate_bps": "1.5",
+            "funding_min_apr_pct": "15.0",
+            "funding_target_notional_usd": "25.0",
+            "triangular_min_net_profit_bps": "3.0",
+            "triangular_target_notional_usd": "100.0",
+            "dislocation_min_bps": "120.0",
+            "dislocation_target_notional_usd": "100.0",
+            "binance_spot_taker_bps": "7.5",
+            "okx_spot_taker_bps": "8.0",
+            "bybit_spot_taker_bps": "10.0",
+            "live_perp_positions": [
+                ["hyperliquid", "ATOM/USDT", "25.0"],
+                ["binance", "ATOM/USDT", "-25.0"],
+                ["hyperliquid", "ADA/USDT", "200.0"],
+                ["binance", "ADA/USDT", "-200.0"]
+            ]
+        }
+    });
+    let (sync, meta) = parse_sync_response_metadata(raw_sync).expect("parse sync metadata");
+    let node = WorkerExecutionNode::from_system_config(SystemConfig::paper_sandbox_default());
+    for (sym, px) in [("ATOM/USDT", dec!(1.00)), ("ADA/USDT", dec!(0.125))] {
+        for ex in [ExchangeId::Binance, ExchangeId::Hyperliquid] {
+            node.store.update_book(make_book(
+                ex,
+                sym,
+                InstrumentType::Perp,
+                vec![(px, dec!(1000))],
+                vec![(px + dec!(0.0002), dec!(1000))],
+                now,
+            ));
+        }
+    }
+    node.sync_lease_capital_limits(meta.capital_limits);
+    let pos_list = meta.live_perp_positions.expect("live_perp_positions");
+    node.portfolio.sync_live_perp_positions(&pos_list);
+    node.position_mgr
+        .reconcile_from_live_perp_positions(&pos_list, &node.store);
+    assert_eq!(
+        node.position_mgr.open_count(),
+        2,
+        "Restarted worker must reconstruct 2 open cross-perp hedged positions"
+    );
+    let lease = &sync.assigned_leases[0];
+    let overflow = node.check_lease_capital_overflow(lease, dec!(25.0));
+    assert!(
+        overflow.is_some(),
+        "Used ~$50 + new $25 = $75 must exceed $60 allocated_capital_usd cap"
+    );
+
+    // 4. Tier-1 CEX (Binance) Post-Only Maker -> Hyperliquid IOC Taker hedge is generated
+    let mut sys_cfg = SystemConfig::paper_sandbox_default();
+    sys_cfg.exchanges.hyperliquid.enabled = true;
+    sys_cfg.strategies.spatial.symbols = vec!["LINK/USDT".to_string()];
+    sys_cfg.strategies.spatial.min_net_spread_bps = dec!(4.0);
+    node.store.update_book(make_book(
+        ExchangeId::Binance,
+        "LINK/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(0.9999), dec!(50000))],
+        vec![(dec!(1.0001), dec!(50000))],
+        now,
+    ));
+    node.store.update_book(make_book(
+        ExchangeId::Binance,
+        "USDC/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(0.9999), dec!(50000))],
+        vec![(dec!(1.0001), dec!(50000))],
+        now,
+    ));
+    // Hotcoin has outlier 1.050 USDC/USDT -> must NOT trip depeg shield!
+    node.store.update_book(make_book(
+        ExchangeId::Hotcoin,
+        "USDC/USDT",
+        InstrumentType::Spot,
+        vec![(dec!(1.049), dec!(10))],
+        vec![(dec!(1.051), dec!(10))],
+        now,
+    ));
+    node.store.update_book(make_book(
+        ExchangeId::Binance,
+        "LINK/USDT",
+        InstrumentType::Perp,
+        vec![(dec!(10.000), dec!(800))],
+        vec![(dec!(10.002), dec!(800))],
+        now,
+    ));
+    node.store.update_book(make_book(
+        ExchangeId::Hyperliquid,
+        "LINK/USDT",
+        InstrumentType::Perp,
+        vec![(dec!(10.018), dec!(800))],
+        vec![(dec!(10.020), dec!(800))],
+        now,
+    ));
+    let opps = SpatialArbitrageStrategy::evaluate_with_config(
+        &sys_cfg.strategies.spatial,
+        &node.store,
+        &sys_cfg.exchanges,
+        Some(&node.portfolio),
+        now,
+    );
+    let bn_mkr_hl_tkr = opps
+        .iter()
+        .find(|o| o.route_key == "maker_taker:LINK/USDT:binance:hyperliquid")
+        .expect("Must generate Binance Post-Only Maker -> Hyperliquid Perp Taker hedge");
+    assert!(node
+        .risk_engine
+        .validate_opportunity(bn_mkr_hl_tkr, &node.store, &node.portfolio, now)
+        .is_ok());
+}

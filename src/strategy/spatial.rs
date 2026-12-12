@@ -115,6 +115,26 @@ fn anchor_tier_rank(ex: ExchangeId) -> u8 {
     }
 }
 
+/// 校验被动挂单所（`maker_ex`）与主动对冲锚定所（`anchor_ex`）的角色组合是否安全有效。
+/// 除传统「二线/滞后所挂单 + 一线 CEX 对冲」外，支持「一线极速撤单 CEX（2~7ms WS）挂单 + Hyperliquid 链上深盘 IOC 吃单对冲」，解决实盘禁止链上挂 Maker 单后的策略角色死锁。
+fn is_valid_maker_hedge_pair(
+    maker_ex: ExchangeId,
+    anchor_ex: ExchangeId,
+    strict_sell_lag: bool,
+) -> bool {
+    if anchor_ex == ExchangeId::Hyperliquid {
+        return anchor_tier_rank(maker_ex) <= 2;
+    }
+    if anchor_tier_rank(anchor_ex) > 2 {
+        return false;
+    }
+    if strict_sell_lag {
+        anchor_tier_rank(maker_ex) > anchor_tier_rank(anchor_ex)
+    } else {
+        anchor_tier_rank(maker_ex) >= anchor_tier_rank(anchor_ex)
+    }
+}
+
 /// 跨所空间、主从做市对冲与双永续价差扫描共享只读上下文（收敛方法入参 <= 5 个）。
 struct SpatialScanContext<'a> {
     cfg: &'a SpatialStrategyConfig,
@@ -519,8 +539,7 @@ impl SpatialArbitrageStrategy {
         maker_ex: ExchangeId,
         anchor_ex: ExchangeId,
     ) -> Option<ArbitrageOpportunity> {
-        if anchor_tier_rank(anchor_ex) > 2
-            || anchor_tier_rank(maker_ex) < anchor_tier_rank(anchor_ex)
+        if !is_valid_maker_hedge_pair(maker_ex, anchor_ex, false)
             || ctx.has_toxic_anchor_flow(anchor_ex, symbol, Side::Sell)
         {
             return None;
@@ -621,8 +640,7 @@ impl SpatialArbitrageStrategy {
         anchor_ex: ExchangeId,
         maker_ex: ExchangeId,
     ) -> Option<ArbitrageOpportunity> {
-        if anchor_tier_rank(anchor_ex) > 2
-            || anchor_tier_rank(maker_ex) <= anchor_tier_rank(anchor_ex)
+        if !is_valid_maker_hedge_pair(maker_ex, anchor_ex, true)
             || ctx.has_toxic_anchor_flow(anchor_ex, symbol, Side::Buy)
         {
             return None;

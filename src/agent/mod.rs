@@ -28,37 +28,88 @@ const ASTRALX_BOOK_MIRROR_DEPTH: usize = 5;
 const CONTROL_RPC_TIMEOUT_MS: u64 = 2_500;
 const CONTROL_HEARTBEAT_INTERVAL_MS: u64 = 1_500;
 
-/// 从控制面同步响应 JSON 中提取各策略租约的剩余亏损保护预算（兼容 `arb-types` 协议升级前后格式）。
-pub fn parse_sync_response_and_loss_budgets(
+/// 控制面心跳同步附带的增量扩展元数据（亏损保护余额、单策略资金配额上限及实盘已同步永续持仓）。
+#[derive(Debug, Default, Clone)]
+pub struct SyncedControlMetadata {
+    pub loss_budgets: HashMap<String, rust_decimal::Decimal>,
+    pub capital_limits: HashMap<String, rust_decimal::Decimal>,
+    pub live_perp_positions: Option<Vec<(ExchangeId, String, rust_decimal::Decimal)>>,
+}
+
+fn parse_optional_json_decimal(val: Option<&serde_json::Value>) -> Option<rust_decimal::Decimal> {
+    let v = val?;
+    if v.is_null() {
+        return None;
+    }
+    v.as_str()
+        .and_then(|s| s.parse::<rust_decimal::Decimal>().ok())
+        .or_else(|| v.as_f64().and_then(rust_decimal::Decimal::from_f64_retain))
+}
+
+/// 从控制面同步响应 JSON 中提取策略亏损保护余额、资金分配上限及实盘在途合约持仓。
+pub fn parse_sync_response_metadata(
     raw_val: serde_json::Value,
-) -> Result<(WorkerCommandSyncResponse, HashMap<String, rust_decimal::Decimal>), serde_json::Error> {
-    let mut budgets = HashMap::new();
+) -> Result<(WorkerCommandSyncResponse, SyncedControlMetadata), serde_json::Error> {
+    let mut meta = SyncedControlMetadata::default();
     if let Some(leases) = raw_val.get("assigned_leases").and_then(|v| v.as_array()) {
         for item in leases {
             let Some(inst_id) = item.get("instance_id").and_then(|v| v.as_str()) else {
                 continue;
             };
-            let Some(rem_val) = item.get("remaining_loss_budget_usd") else {
-                continue;
-            };
-            if rem_val.is_null() {
-                continue;
+            if let Some(rem) = parse_optional_json_decimal(item.get("remaining_loss_budget_usd")) {
+                meta.loss_budgets.insert(inst_id.to_string(), rem);
             }
-            let parsed = rem_val
-                .as_str()
-                .and_then(|s| s.parse::<rust_decimal::Decimal>().ok())
-                .or_else(|| {
-                    rem_val
-                        .as_f64()
-                        .and_then(rust_decimal::Decimal::from_f64_retain)
-                });
-            if let Some(dec_budget) = parsed {
-                budgets.insert(inst_id.to_string(), dec_budget);
+            if let Some(cap) = parse_optional_json_decimal(item.get("allocated_capital_usd")) {
+                if cap > rust_decimal::Decimal::ZERO {
+                    meta.capital_limits.insert(inst_id.to_string(), cap);
+                }
+            }
+        }
+    }
+    if let Some(rt) = raw_val.get("runtime_config") {
+        let is_live = rt
+            .get("execution_mode")
+            .and_then(|v| v.as_str())
+            .is_some_and(|m| m.eq_ignore_ascii_case("live"));
+        if is_live {
+            let mut list = Vec::new();
+            if let Some(arr) = rt.get("live_perp_positions").and_then(|v| v.as_array()) {
+                for row in arr {
+                    if let Ok(tup) =
+                        serde_json::from_value::<(ExchangeId, String, rust_decimal::Decimal)>(
+                            row.clone(),
+                        )
+                    {
+                        list.push(tup);
+                    }
+                }
+            }
+            if rt.get("live_perp_positions").is_some() {
+                meta.live_perp_positions = Some(list);
             }
         }
     }
     let sync = serde_json::from_value::<WorkerCommandSyncResponse>(raw_val)?;
-    Ok((sync, budgets))
+    Ok((sync, meta))
+}
+
+/// 从控制面同步响应 JSON 中提取各策略租约的剩余亏损保护预算（兼容 `arb-types` 协议升级前后格式）。
+pub fn parse_sync_response_and_loss_budgets(
+    raw_val: serde_json::Value,
+) -> Result<(WorkerCommandSyncResponse, HashMap<String, rust_decimal::Decimal>), serde_json::Error> {
+    let (sync, meta) = parse_sync_response_metadata(raw_val)?;
+    Ok((sync, meta.loss_budgets))
+}
+
+/// 将控制面同步的亏损预算、策略配额上限与交易所真实在途合约仓位应用到工作节点。
+fn apply_synced_control_metadata(node: &WorkerExecutionNode, meta: SyncedControlMetadata) {
+    node.sync_lease_loss_budgets(meta.loss_budgets, node.outbox.is_empty());
+    node.sync_lease_capital_limits(meta.capital_limits);
+    if let Some(pos_list) = meta.live_perp_positions {
+        node.portfolio.sync_live_perp_positions(&pos_list);
+        node.position_mgr
+            .reconcile_from_live_perp_positions(&pos_list, &node.store);
+    }
 }
 
 /// 为发往控制面的内部 RPC 请求附加常量时间节点令牌与 `±30s` 时间窗防重放 `HMAC-SHA-256` 签名头。
@@ -221,11 +272,11 @@ async fn try_register_with_control_plane(
     match resp_res {
         Ok(resp) if resp.status().is_success() => {
             if let Ok(raw_val) = resp.json::<serde_json::Value>().await {
-                if let Ok((sync, budgets)) = parse_sync_response_and_loss_budgets(raw_val) {
+                if let Ok((sync, meta)) = parse_sync_response_metadata(raw_val) {
                     node.fencer
                         .acquire_or_renew(sync.node_lease_epoch, sync.lease_expires_at_ms);
                     apply_control_plane_sync(node, &sync);
-                    node.sync_lease_loss_budgets(budgets, node.outbox.is_empty());
+                    apply_synced_control_metadata(node, meta);
                     info!(
                         node_id = %cfg.node_id,
                         epoch = sync.node_lease_epoch,
@@ -376,11 +427,11 @@ async fn send_worker_heartbeat_step(
     match resp_res {
         Ok(resp) if resp.status().is_success() => {
             if let Ok(raw_val) = resp.json::<serde_json::Value>().await {
-                if let Ok((sync, budgets)) = parse_sync_response_and_loss_budgets(raw_val) {
+                if let Ok((sync, meta)) = parse_sync_response_metadata(raw_val) {
                     node.fencer
                         .acquire_or_renew(sync.node_lease_epoch, sync.lease_expires_at_ms);
                     apply_control_plane_sync(node, &sync);
-                    node.sync_lease_loss_budgets(budgets, node.outbox.is_empty());
+                    apply_synced_control_metadata(node, meta);
                 }
             }
             true
@@ -405,6 +456,8 @@ async fn send_worker_heartbeat_step(
 pub fn apply_control_plane_sync(node: &WorkerExecutionNode, sync: &WorkerCommandSyncResponse) {
     node.set_leased_instances(sync.assigned_leases.clone());
     let mut leased_symbols: HashSet<String> = HashSet::new();
+    let mut leased_exchanges: HashSet<ExchangeId> = HashSet::new();
+    let mut any_unscoped_lease = false;
     let mut has_spatial = false;
     let mut has_funding = false;
     let mut has_tri = false;
@@ -418,6 +471,13 @@ pub fn apply_control_plane_sync(node: &WorkerExecutionNode, sync: &WorkerCommand
     for lease in &sync.assigned_leases {
         if !lease.enabled || sync.drain_requested {
             continue;
+        }
+        if lease.allowed_exchanges.is_empty() {
+            any_unscoped_lease = true;
+        } else {
+            for &ex in &lease.allowed_exchanges {
+                leased_exchanges.insert(ex);
+            }
         }
         strategy_bindings.push((lease.instance_id.clone(), lease.symbols.clone()));
         for sym in &lease.symbols {
@@ -465,7 +525,13 @@ pub fn apply_control_plane_sync(node: &WorkerExecutionNode, sync: &WorkerCommand
                     );
                 }
             }
-            "dislocation_wick_sniper" | "quant_hl_cascade" => {
+            "dislocation_wick_sniper"
+            | "quant_hl_cascade"
+            | "quant_onchain_liquidation_cascade"
+            | "quant_obi_reversal"
+            | "quant_micro_obi_reversal"
+            | "quant_vol_breakout"
+            | "quant_volatility_breakout" => {
                 has_dislocation = true;
             }
             _ => {
@@ -560,13 +626,33 @@ pub fn apply_control_plane_sync(node: &WorkerExecutionNode, sync: &WorkerCommand
         Ok(())
     });
 
-    if let Some(rt) = rt_opt {
+    if let Some(ref rt) = rt_opt {
         node.catalog.apply_wallet_overrides(&rt.wallet_overrides);
         for ex in ExchangeId::ALL {
             node.risk_engine
                 .set_venue_isolated(ex, rt.isolated_venues.contains(&ex));
         }
-        sync_worker_credentials(&node.credential_vault, &rt);
+        sync_worker_credentials(&node.credential_vault, rt);
+    }
+
+    // 同步完凭证后，按当前节点实际承接的策略租约收敛行情订阅交易所，并在无密钥时静默休眠 AstralX 防 401 刷屏与高 CPU
+    if !sync.assigned_leases.is_empty() && !any_unscoped_lease && !leased_exchanges.is_empty() {
+        let mut active_exs = leased_exchanges;
+        if active_exs.contains(&ExchangeId::Hyperliquid) {
+            active_exs.insert(ExchangeId::Binance);
+        }
+        let has_ast_key = node.credential_vault.get().astralx_key.is_some();
+        let _ = node.config_mgr.update_with(false, |cfg| {
+            let is_live_feed = cfg.feed_mode == crate::config::FeedMode::Live;
+            cfg.exchanges.binance.enabled = active_exs.contains(&ExchangeId::Binance);
+            cfg.exchanges.okx.enabled = active_exs.contains(&ExchangeId::Okx);
+            cfg.exchanges.bybit.enabled = active_exs.contains(&ExchangeId::Bybit);
+            cfg.exchanges.hotcoin.enabled = active_exs.contains(&ExchangeId::Hotcoin);
+            cfg.exchanges.hyperliquid.enabled = active_exs.contains(&ExchangeId::Hyperliquid);
+            cfg.exchanges.astralx.enabled =
+                active_exs.contains(&ExchangeId::Astralx) && (!is_live_feed || has_ast_key);
+            Ok(())
+        });
     }
 
     node.rebuild_shard_index(&active_syms_vec, &strategy_bindings);

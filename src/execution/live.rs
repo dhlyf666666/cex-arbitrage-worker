@@ -576,6 +576,11 @@ impl LiveRestExecutor {
 
         let symbol = to_exchange_symbol(ExchangeId::Binance, &req.symbol, req.instrument);
         let ts = Utc::now().timestamp_millis();
+        let reduce_clause = if req.instrument == InstrumentType::Perp && req.is_rollback {
+            "&reduceOnly=true"
+        } else {
+            ""
+        };
         let query = match (
             req.order_type,
             req.limit_price.filter(|p| *p > Decimal::ZERO),
@@ -590,28 +595,31 @@ impl LiveRestExecutor {
                 ts
             ),
             (OrderType::PostOnly, Some(px)) => format!(
-                "symbol={}&side={}&type=LIMIT&timeInForce=GTX&quantity={}&price={}&newClientOrderId={}&recvWindow=5000&timestamp={}",
+                "symbol={}&side={}&type=LIMIT&timeInForce=GTX&quantity={}&price={}{}&newClientOrderId={}&recvWindow=5000&timestamp={}",
                 symbol,
                 req.side.as_upper(),
                 req.quantity.normalize(),
                 px.normalize(),
+                reduce_clause,
                 req.client_order_id,
                 ts
             ),
             (OrderType::IocLimit, Some(px)) => format!(
-                "symbol={}&side={}&type=LIMIT&timeInForce=IOC&quantity={}&price={}&newClientOrderId={}&newOrderRespType=RESULT&recvWindow=5000&timestamp={}",
+                "symbol={}&side={}&type=LIMIT&timeInForce=IOC&quantity={}&price={}{}&newClientOrderId={}&newOrderRespType=RESULT&recvWindow=5000&timestamp={}",
                 symbol,
                 req.side.as_upper(),
                 req.quantity.normalize(),
                 px.normalize(),
+                reduce_clause,
                 req.client_order_id,
                 ts
             ),
             _ => format!(
-                "symbol={}&side={}&type=MARKET&quantity={}&newClientOrderId={}&newOrderRespType=RESULT&recvWindow=5000&timestamp={}",
+                "symbol={}&side={}&type=MARKET&quantity={}{}&newClientOrderId={}&newOrderRespType=RESULT&recvWindow=5000&timestamp={}",
                 symbol,
                 req.side.as_upper(),
                 req.quantity.normalize(),
+                reduce_clause,
                 req.client_order_id,
                 ts
             ),
@@ -642,8 +650,8 @@ impl LiveRestExecutor {
             None if req.order_type == OrderType::PostOnly => Decimal::ZERO,
             None => req.quantity,
         };
-        if req.order_type == OrderType::IocLimit && executed_qty <= Decimal::ZERO {
-            anyhow::bail!("Binance IOC order expired with zero fill: {}", resp);
+        if req.order_type != OrderType::PostOnly && executed_qty <= Decimal::ZERO {
+            anyhow::bail!("Binance Taker order returned zero fill: {}", resp);
         }
         let quote_qty = resp["cummulativeQuoteQty"]
             .as_str()
@@ -700,6 +708,9 @@ impl LiveRestExecutor {
             "side": side,
             "sz": sz_str,
         });
+        if req.instrument == InstrumentType::Perp && req.is_rollback {
+            body_json["reduceOnly"] = json!(true);
+        }
         match (
             req.order_type,
             req.limit_price.filter(|p| *p > Decimal::ZERO),
@@ -788,6 +799,9 @@ impl LiveRestExecutor {
             "qty": req.quantity.normalize().to_string(),
             "orderLinkId": req.client_order_id,
         });
+        if req.instrument == InstrumentType::Perp && req.is_rollback {
+            payload["reduceOnly"] = json!(true);
+        }
         match (
             req.order_type,
             req.limit_price.filter(|p| *p > Decimal::ZERO),
@@ -2004,6 +2018,43 @@ impl LiveRestExecutor {
         })
     }
 
+    /// 向 Hyperliquid `/exchange` 发送带重试与响应校验的撤单动作，返回撤单请求是否已被链上节点确认受理。
+    async fn send_hyperliquid_cancel_with_retry(
+        &self,
+        signer: &HyperliquidEip712Signer,
+        base_url: &str,
+        is_mainnet: bool,
+        asset_id: u32,
+        oid_u64: u64,
+    ) -> bool {
+        for attempt in 0..2u8 {
+            let nonce_ms = Utc::now().timestamp_millis().max(1) as u64 + u64::from(attempt);
+            let Ok(cancel_payload) =
+                signer.sign_cancel_action(asset_id, oid_u64, nonce_ms, None, is_mainnet)
+            else {
+                return false;
+            };
+            if let Ok(resp) = self
+                .client
+                .post(format!("{}/exchange", base_url))
+                .json(&cancel_payload)
+                .send()
+                .await
+            {
+                if let Ok(val) = resp.json::<Value>().await {
+                    if val.get("status").and_then(Value::as_str) == Some("ok") {
+                        return true;
+                    }
+                    tracing::warn!(oid = oid_u64, attempt, response = %val, "Hyperliquid cancel returned non-ok");
+                }
+            }
+            if attempt == 0 {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        }
+        false
+    }
+
     /// 查询或撤销 Hyperliquid L1 `Alo` 被动做市挂单，返回精确的累计成交增量与终态标志。
     async fn hyperliquid_order_lifecycle(
         &self,
@@ -2038,6 +2089,7 @@ impl LiveRestExecutor {
             .trim_end_matches('/');
         let is_mainnet = !base_url.to_lowercase().contains("testnet");
 
+        let mut cancel_confirmed = false;
         if is_cancel {
             let (asset_id, _) = resolve_worker_hl_asset_meta(
                 &self.client,
@@ -2047,14 +2099,8 @@ impl LiveRestExecutor {
                 &req.symbol,
             )
             .await?;
-            let nonce_ms = Utc::now().timestamp_millis().max(1) as u64;
-            let cancel_payload =
-                signer.sign_cancel_action(asset_id, oid_u64, nonce_ms, None, is_mainnet)?;
-            let _ = self
-                .client
-                .post(format!("{}/exchange", base_url))
-                .json(&cancel_payload)
-                .send()
+            cancel_confirmed = self
+                .send_hyperliquid_cancel_with_retry(&signer, base_url, is_mainnet, asset_id, oid_u64)
                 .await;
         }
 
@@ -2071,30 +2117,12 @@ impl LiveRestExecutor {
             .error_for_status()?
             .json()
             .await?;
-        let ord_wrap = &resp["order"];
-        let inner_ord = &ord_wrap["order"];
-        let orig_sz = parse_worker_json_dec(inner_ord.get("origSz")).max(req.quantity);
-        let rem_sz = parse_worker_json_dec(inner_ord.get("sz"));
-        let st_str = ord_wrap
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_lowercase();
-        let filled_qty = if st_str == "filled" {
-            orig_sz
-        } else {
-            (orig_sz - rem_sz).max(Decimal::ZERO)
-        };
-        let px = parse_worker_json_dec(inner_ord.get("limitPx"))
-            .max(req.limit_price.unwrap_or(Decimal::ZERO));
-        let is_terminal = is_cancel
-            || !matches!(st_str.as_str(), "open" | "resting" | "");
-        Ok(MakerOrderProgress {
-            exchange_order_id: order_id.to_string(),
-            filled_qty: filled_qty.normalize(),
-            avg_fill_price: px,
-            is_terminal,
-        })
+        Ok(parse_hyperliquid_order_status_progress(
+            &resp,
+            req,
+            order_id,
+            cancel_confirmed,
+        ))
     }
 }
 
@@ -2114,6 +2142,24 @@ impl ExchangeExecutor for LiveRestExecutor {
         let sys_cfg = self.config_mgr.get();
         match result {
             Ok((order_id, filled_qty, avg_px)) => {
+                if req.order_type != OrderType::PostOnly && filled_qty <= Decimal::ZERO {
+                    return LegExecutionResult {
+                        leg_index,
+                        exchange: req.exchange,
+                        symbol: req.symbol,
+                        instrument: req.instrument,
+                        side: req.side,
+                        requested_qty: req.quantity,
+                        filled_qty: Decimal::ZERO,
+                        avg_fill_price: Decimal::ZERO,
+                        fee_usd: Decimal::ZERO,
+                        success: false,
+                        is_rollback: req.is_rollback,
+                        exchange_order_id: Some(order_id),
+                        error: Some("Taker order returned zero filled quantity".to_string()),
+                        latency_us: start.elapsed().as_micros() as u64,
+                    };
+                }
                 let effective_px = if avg_px > Decimal::ZERO {
                     avg_px
                 } else {
@@ -2546,12 +2592,68 @@ fn parse_worker_hl_order_response(
             .and_then(Value::as_u64)
             .map(|n| n.to_string())
             .unwrap_or_else(|| "hl-resting".to_string());
-        let init_qty = if is_post_only {
-            Decimal::ZERO
-        } else {
-            fallback_sz
-        };
-        return Ok((oid, init_qty, fallback_px));
+        if !is_post_only {
+            anyhow::bail!("Hyperliquid Taker IOC order unexpectedly rested without filling: {}", oid);
+        }
+        return Ok((oid, Decimal::ZERO, fallback_px));
     }
     anyhow::bail!("Unrecognized Hyperliquid order status: {}", first_status)
+}
+
+/// 解析 Hyperliquid `/info` `orderStatus` 响应，杜绝 `unknownOid` 或缺失字段被误算为满额成交。
+pub fn parse_hyperliquid_order_status_progress(
+    resp: &Value,
+    req: &OrderRequest,
+    order_id: &str,
+    cancel_confirmed: bool,
+) -> MakerOrderProgress {
+    let fallback_px = req.limit_price.unwrap_or(Decimal::ZERO);
+    let top_status = resp.get("status").and_then(Value::as_str).unwrap_or("");
+    let ord_wrap = &resp["order"];
+    let inner_ord = &ord_wrap["order"];
+    if top_status != "order" || !inner_ord.is_object() {
+        return MakerOrderProgress {
+            exchange_order_id: order_id.to_string(),
+            filled_qty: Decimal::ZERO,
+            avg_fill_price: fallback_px,
+            is_terminal: cancel_confirmed,
+        };
+    }
+
+    let st_str = ord_wrap
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_lowercase();
+    let has_orig = inner_ord.get("origSz").is_some();
+    let has_rem = inner_ord.get("sz").is_some();
+    let orig_sz = parse_worker_json_dec(inner_ord.get("origSz"));
+    let rem_sz = parse_worker_json_dec(inner_ord.get("sz"));
+
+    let filled_qty = if st_str == "filled" {
+        if orig_sz > Decimal::ZERO {
+            orig_sz
+        } else {
+            req.quantity
+        }
+    } else if has_orig && has_rem && orig_sz > Decimal::ZERO {
+        (orig_sz - rem_sz).max(Decimal::ZERO)
+    } else {
+        Decimal::ZERO
+    };
+    let px = {
+        let lpx = parse_worker_json_dec(inner_ord.get("limitPx"));
+        if lpx > Decimal::ZERO {
+            lpx
+        } else {
+            fallback_px
+        }
+    };
+    let is_terminal = cancel_confirmed || !matches!(st_str.as_str(), "open" | "resting" | "");
+    MakerOrderProgress {
+        exchange_order_id: order_id.to_string(),
+        filled_qty: filled_qty.normalize(),
+        avg_fill_price: px,
+        is_terminal,
+    }
 }

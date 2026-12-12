@@ -42,6 +42,7 @@ const DEDUP_WINDOW_QUANT_HL_CASCADE_MS: i64 = 45_000;
 const DEDUP_WINDOW_QUANT_OBI_MS: i64 = 20_000;
 const DEDUP_WINDOW_FUNDING_MS: i64 = 120_000;
 const DEDUP_WINDOW_SPATIAL_MS: i64 = 1_500;
+const DEDUP_STATIC_SPREAD_SUPPRESS_MS: i64 = 60_000;
 const CANARY_LIVE_MAX_NOTIONAL_USD: i64 = 250;
 const MAX_LIVE_EXECUTIONS_PER_BATCH: usize = 2;
 const MAX_OUTBOX_LOGGED_OPPS_PER_BATCH: usize = 8;
@@ -66,8 +67,8 @@ pub fn lease_matches_opportunity(
             "spatial_maker_taker" => rk.starts_with("maker_taker:"),
             "perp_spatial_taker" => rk.starts_with("perp_spatial:"),
             "perp_basis_mean_reversion" => rk.starts_with("basis_mr:"),
-            "quant_xs_momentum" => rk.starts_with("quant_xs:"),
-            "quant_ml_gbdt" => rk.starts_with("quant_ml:"),
+            "quant_xs_momentum" | "quant_cross_sectional_momentum" => rk.starts_with("quant_xs:"),
+            "quant_ml_gbdt" | "quant_self_evolving_ml" => rk.starts_with("quant_ml:"),
             "vip_volume_rebalance_assist" => {
                 !rk.starts_with("maker_taker:")
                     && !rk.starts_with("basis_mr:")
@@ -87,9 +88,11 @@ pub fn lease_matches_opportunity(
         },
         StrategyKind::Dislocation => match lease.archetype_key.as_str() {
             "dislocation_wick_sniper" => !rk.starts_with("quant_"),
-            "quant_obi_reversal" => rk.starts_with("quant_obi:"),
-            "quant_vol_breakout" => rk.starts_with("quant_breakout:"),
-            "quant_hl_cascade" => rk.starts_with("quant_hl_cascade:"),
+            "quant_obi_reversal" | "quant_micro_obi_reversal" => rk.starts_with("quant_obi:"),
+            "quant_vol_breakout" | "quant_volatility_breakout" => rk.starts_with("quant_breakout:"),
+            "quant_hl_cascade" | "quant_onchain_liquidation_cascade" => {
+                rk.starts_with("quant_hl_cascade:")
+            }
             _ => false,
         },
     };
@@ -168,6 +171,7 @@ pub struct WorkerExecutionNode {
     pub observability: crate::observability::WorkerObservability,
     leased_instances: Arc<RwLock<Option<Vec<StrategyAssignmentLease>>>>,
     lease_loss_budgets: Arc<RwLock<HashMap<String, Decimal>>>,
+    lease_capital_limits: Arc<RwLock<HashMap<String, Decimal>>>,
     lease_window_pnl: Arc<RwLock<HashMap<String, Decimal>>>,
     paused: Arc<AtomicBool>,
     active_ws_streams: Arc<AtomicUsize>,
@@ -269,6 +273,7 @@ impl WorkerExecutionNode {
             observability: crate::observability::WorkerObservability::new(),
             leased_instances: Arc::new(RwLock::new(None)),
             lease_loss_budgets: Arc::new(RwLock::new(HashMap::new())),
+            lease_capital_limits: Arc::new(RwLock::new(HashMap::new())),
             lease_window_pnl: Arc::new(RwLock::new(HashMap::new())),
             paused: Arc::new(AtomicBool::new(false)),
             active_ws_streams: Arc::new(AtomicUsize::new(active_streams_init)),
@@ -305,9 +310,38 @@ impl WorkerExecutionNode {
     pub fn set_leased_instances(&self, leases: Vec<StrategyAssignmentLease>) {
         if leases.is_empty() {
             self.lease_loss_budgets.write().clear();
+            self.lease_capital_limits.write().clear();
             self.lease_window_pnl.write().clear();
         }
         *self.leased_instances.write() = Some(leases);
+    }
+
+    /// 同步控制面下发的各策略单边总分配资金上限（`allocated_capital_usd`）。
+    pub fn sync_lease_capital_limits(&self, limits: HashMap<String, Decimal>) {
+        *self.lease_capital_limits.write() = limits;
+    }
+
+    /// 校验生命周期持仓型策略（费率套利 / 基差回归）当前已占用单边资金叠加本笔是否超出 `allocated_capital_usd`。
+    pub fn check_lease_capital_overflow(
+        &self,
+        lease: &StrategyAssignmentLease,
+        order_notional_usd: Decimal,
+    ) -> Option<(Decimal, Decimal)> {
+        let cap = self
+            .lease_capital_limits
+            .read()
+            .get(&lease.instance_id)
+            .copied()
+            .unwrap_or(Decimal::ZERO);
+        if cap <= Decimal::ZERO {
+            return None;
+        }
+        let used = self.portfolio.single_side_perp_exposure_for_scope(
+            &lease.allowed_exchanges,
+            &lease.symbols,
+            &self.store,
+        );
+        (used + order_notional_usd > cap).then_some((used.round_dp(2), cap.round_dp(2)))
     }
 
     /// 同步控制面下发的各策略剩余亏损保护预算；若本地遥测发件箱已清空，则一并重置心跳窗口内累计盈亏。
@@ -541,7 +575,7 @@ impl WorkerExecutionNode {
         syms
     }
 
-    /// 按策略时间尺度与净边际跳升幅度在集群租约模式下对候选信号做滑窗去重。
+    /// 按策略时间尺度与净边际跳升幅度在集群租约模式下做滑窗去重；若盘口价差静止未变则静默抑制 60 秒防止固定 Tick 差刷屏。
     fn retain_deduplicated_lease_signals(
         &self,
         opps: &mut Vec<ArbitrageOpportunity>,
@@ -551,7 +585,13 @@ impl WorkerExecutionNode {
         opps.retain(|opp| {
             let (win_ms, jump_bps) = Self::dedup_window_for_opportunity(opp);
             if let Some(&(prev_ms, prev_bps)) = dedup.get(&opp.route_key) {
-                if now_ms.saturating_sub(prev_ms) < win_ms && (opp.net_edge_bps - prev_bps) < jump_bps {
+                let elapsed = now_ms.saturating_sub(prev_ms);
+                let delta = opp.net_edge_bps - prev_bps;
+                if elapsed < win_ms && delta < jump_bps {
+                    return false;
+                }
+                let static_win = win_ms.max(DEDUP_STATIC_SPREAD_SUPPRESS_MS);
+                if elapsed < static_win && delta.abs() < jump_bps {
                     return false;
                 }
             }
@@ -642,6 +682,23 @@ impl WorkerExecutionNode {
                 leg.quantity = (leg.quantity * scale).round_dp(6);
             }
         }
+        let is_lifecycle =
+            opp.strategy == StrategyKind::FundingRate || opp.route_key.starts_with("basis_mr:");
+        if is_lifecycle {
+            if let Some((used_usd, cap_usd)) =
+                self.check_lease_capital_overflow(lease, opp.notional_usd)
+            {
+                warn!(
+                    instance = %lease.instance_id,
+                    route = %opp.route_key,
+                    used_usd = %used_usd,
+                    order_usd = %opp.notional_usd,
+                    allocated_cap_usd = %cap_usd,
+                    "实盘信号被拦截：该策略在途单边持仓叠加本笔已超出分配资金上限"
+                );
+                return Err(());
+            }
+        }
         Ok(Some(lease.instance_id.clone()))
     }
 
@@ -668,7 +725,14 @@ impl WorkerExecutionNode {
             );
             return false;
         }
-        if is_lifecycle_pos && self.position_mgr.has_open_opportunity_position(opp) {
+        let has_live_exchange_pos = exec_mode == crate::config::ExecutionMode::Live
+            && opp.legs.iter().any(|l| {
+                l.instrument == crate::types::InstrumentType::Perp
+                    && !self.portfolio.perp_position(l.exchange, &l.symbol).is_zero()
+            });
+        if is_lifecycle_pos
+            && (self.position_mgr.has_open_opportunity_position(opp) || has_live_exchange_pos)
+        {
             warn!(instance = live_tag, route = %opp.route_key, "实盘信号被拦截：该币对已存在持仓");
             return false;
         }

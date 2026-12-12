@@ -396,6 +396,7 @@ pub fn spawn_market_feeds(
         let mut active_mode = initial.feed_mode;
         let mut active_symbols = initial.symbols.clone();
         active_symbols.sort();
+        let mut active_venues = initial.exchanges.enabled_exchanges();
         let mut active_ast_key = sup_ctx.vault.as_ref().and_then(|v| v.get().astralx_key);
         let mut active_cat_epoch = sup_ctx.catalog.as_ref().map_or(0, |c| c.epoch());
 
@@ -418,10 +419,12 @@ pub fn spawn_market_feeds(
                     let latest = sup_ctx.config_mgr.get();
                     let mut latest_syms = latest.symbols.clone();
                     latest_syms.sort();
+                    let latest_venues = latest.exchanges.enabled_exchanges();
                     let latest_ast_key = sup_ctx.vault.as_ref().and_then(|v| v.get().astralx_key);
                     let latest_epoch = sup_ctx.catalog.as_ref().map_or(0, |c| c.epoch());
                     if latest.feed_mode != active_mode
                         || latest_syms != active_symbols
+                        || latest_venues != active_venues
                         || latest_ast_key != active_ast_key
                         || (latest_epoch != active_cat_epoch && active_cat_epoch == 1)
                     {
@@ -431,6 +434,7 @@ pub fn spawn_market_feeds(
                         }
                         active_mode = latest.feed_mode;
                         active_symbols = latest_syms;
+                        active_venues = latest_venues;
                         active_ast_key = latest_ast_key;
                         active_cat_epoch = latest_epoch;
                         let (next_tx, next_rx) = watch::channel(false);

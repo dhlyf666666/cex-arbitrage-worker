@@ -491,12 +491,16 @@ impl MarketStore {
         }
     }
 
-    /// 查询指定交易所永续合约的动态结算周期小时数（未显式识别时返回标准 8h）。
+    /// 查询指定交易所永续合约的动态结算周期小时数（Hyperliquid 原生默认 1h，中心化交易所默认 8h）。
     pub fn funding_interval_hours(&self, exchange: ExchangeId, symbol: &str) -> u32 {
         self.funding_intervals
             .get(&(exchange, symbol.to_string()))
             .map(|v| (*v.value()).clamp(1, 24))
-            .unwrap_or(DEFAULT_FUNDING_INTERVAL_HOURS)
+            .unwrap_or(if exchange == ExchangeId::Hyperliquid {
+                1
+            } else {
+                DEFAULT_FUNDING_INTERVAL_HOURS
+            })
     }
 
     /// 计算指定盘口在「主从非对称新鲜度」规则下的最大允许年龄（毫秒）。
