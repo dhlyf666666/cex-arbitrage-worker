@@ -50,77 +50,93 @@ fn parse_optional_json_decimal(val: Option<&serde_json::Value>) -> Option<rust_d
         .or_else(|| v.as_f64().and_then(rust_decimal::Decimal::from_f64_retain))
 }
 
-/// 提取策略预算、持仓和合约杠杆授权。旧版心跳缺少授权时保留空集合。
+/// 提取策略租约列表中的剩余亏损保护预算、单边分配资金上限、暂停新单状态与抢占账户映射。
+fn populate_assigned_lease_metadata(
+    leases: &[serde_json::Value],
+    meta: &mut SyncedControlMetadata,
+) {
+    for item in leases {
+        let Some(inst_id) = item.get("instance_id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if let Some(rem) = parse_optional_json_decimal(item.get("remaining_loss_budget_usd")) {
+            meta.loss_budgets.insert(inst_id.to_string(), rem);
+        }
+        if let Some(cap) = parse_optional_json_decimal(item.get("allocated_capital_usd")) {
+            if cap > rust_decimal::Decimal::ZERO {
+                meta.capital_limits.insert(inst_id.to_string(), cap);
+            }
+        }
+        if item
+            .get("pause_new_orders")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            meta.paused_new_orders.insert(inst_id.to_string());
+        }
+        let Some(ca_obj) = item.get("claimed_accounts").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        let cmap: HashMap<String, String> = ca_obj
+            .iter()
+            .filter_map(|(k, v)| v.as_str().map(|acc| (k.clone(), acc.to_string())))
+            .collect();
+        if !cmap.is_empty() {
+            meta.claimed_accounts.insert(inst_id.to_string(), cmap);
+        }
+    }
+}
+
+/// 提取运行时配置中的抢占子账户凭据、已核验合约授权与交易所真实持仓快照；实盘空仓缺省按空列表覆盖清空。
+fn populate_runtime_config_metadata(
+    rt: &serde_json::Value,
+    meta: &mut SyncedControlMetadata,
+) -> Result<(), serde_json::Error> {
+    if let Some(creds_val) = rt.get("account_credentials") {
+        if let Ok(parsed_creds) = serde_json::from_value::<
+            HashMap<String, crate::execution::live::SubAccountCredential>,
+        >(creds_val.clone())
+        {
+            meta.account_credentials = parsed_creds;
+        }
+    }
+    let is_live = rt
+        .get("execution_mode")
+        .and_then(|v| v.as_str())
+        .is_some_and(|m| m.eq_ignore_ascii_case("live"));
+    if !is_live {
+        return Ok(());
+    }
+    if let Some(verified) = rt.get("verified_perps") {
+        meta.verified_perps = serde_json::from_value(verified.clone())?;
+    }
+    let mut list = Vec::new();
+    if let Some(arr) = rt.get("live_perp_positions").and_then(|v| v.as_array()) {
+        for row in arr {
+            if let Ok(tup) = serde_json::from_value::<(
+                ExchangeId,
+                String,
+                rust_decimal::Decimal,
+            )>(row.clone())
+            {
+                list.push(tup);
+            }
+        }
+    }
+    meta.live_perp_positions = Some(list);
+    Ok(())
+}
+
+/// 提取策略预算、持仓和合约杠杆授权。旧版心跳缺少授权时保留空集合，实盘空仓时显式返回空持仓列表清空本地残留。
 pub fn parse_sync_response_metadata(
     raw_val: serde_json::Value,
 ) -> Result<(WorkerCommandSyncResponse, SyncedControlMetadata), serde_json::Error> {
     let mut meta = SyncedControlMetadata::default();
     if let Some(leases) = raw_val.get("assigned_leases").and_then(|v| v.as_array()) {
-        for item in leases {
-            let Some(inst_id) = item.get("instance_id").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            if let Some(rem) = parse_optional_json_decimal(item.get("remaining_loss_budget_usd")) {
-                meta.loss_budgets.insert(inst_id.to_string(), rem);
-            }
-            if let Some(cap) = parse_optional_json_decimal(item.get("allocated_capital_usd")) {
-                if cap > rust_decimal::Decimal::ZERO {
-                    meta.capital_limits.insert(inst_id.to_string(), cap);
-                }
-            }
-            if item
-                .get("pause_new_orders")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            {
-                meta.paused_new_orders.insert(inst_id.to_string());
-            }
-            if let Some(ca_obj) = item.get("claimed_accounts").and_then(|v| v.as_object()) {
-                let mut cmap = HashMap::new();
-                for (k, v) in ca_obj {
-                    if let Some(acc_id) = v.as_str() {
-                        cmap.insert(k.clone(), acc_id.to_string());
-                    }
-                }
-                if !cmap.is_empty() {
-                    meta.claimed_accounts.insert(inst_id.to_string(), cmap);
-                }
-            }
-        }
+        populate_assigned_lease_metadata(leases, &mut meta);
     }
     if let Some(rt) = raw_val.get("runtime_config") {
-        if let Some(creds_val) = rt.get("account_credentials") {
-            if let Ok(parsed_creds) = serde_json::from_value::<
-                HashMap<String, crate::execution::live::SubAccountCredential>,
-            >(creds_val.clone())
-            {
-                meta.account_credentials = parsed_creds;
-            }
-        }
-        let is_live = rt
-            .get("execution_mode")
-            .and_then(|v| v.as_str())
-            .is_some_and(|m| m.eq_ignore_ascii_case("live"));
-        if is_live {
-            if let Some(verified) = rt.get("verified_perps") {
-                meta.verified_perps = serde_json::from_value(verified.clone())?;
-            }
-            let mut list = Vec::new();
-            if let Some(arr) = rt.get("live_perp_positions").and_then(|v| v.as_array()) {
-                for row in arr {
-                    if let Ok(tup) =
-                        serde_json::from_value::<(ExchangeId, String, rust_decimal::Decimal)>(
-                            row.clone(),
-                        )
-                    {
-                        list.push(tup);
-                    }
-                }
-            }
-            if rt.get("live_perp_positions").is_some() {
-                meta.live_perp_positions = Some(list);
-            }
-        }
+        populate_runtime_config_metadata(rt, &mut meta)?;
     }
     let sync = serde_json::from_value::<WorkerCommandSyncResponse>(raw_val)?;
     Ok((sync, meta))
@@ -859,7 +875,11 @@ mod leverage_tests {
         raw["runtime_config"]["verified_perps"] = json!([["funding","binance","ATOM/USDT"]]);
         let (_, live) = parse_sync_response_metadata(raw.clone()).unwrap();
         assert_eq!(live.verified_perps, vec![("funding".into(), ExchangeId::Binance, "ATOM/USDT".into())]);
+        // 实盘空仓（无论字段为空数组或被旧版控制面省略）都必须显式返回 Some(vec![]) 以清空工作节点幽灵额度占用
+        assert_eq!(live.live_perp_positions, Some(vec![]));
         raw["runtime_config"]["execution_mode"] = json!("paper");
-        assert!(parse_sync_response_metadata(raw).unwrap().1.verified_perps.is_empty());
+        let (_, paper) = parse_sync_response_metadata(raw).unwrap();
+        assert!(paper.verified_perps.is_empty());
+        assert_eq!(paper.live_perp_positions, None);
     }
 }
