@@ -28,12 +28,16 @@ const ASTRALX_BOOK_MIRROR_DEPTH: usize = 5;
 const CONTROL_RPC_TIMEOUT_MS: u64 = 2_500;
 const CONTROL_HEARTBEAT_INTERVAL_MS: u64 = 1_500;
 
-/// 控制面心跳同步附带的增量扩展元数据（亏损保护余额、单策略资金配额上限及实盘已同步永续持仓）。
+/// 心跳携带的策略风控预算、暂停新单状态、子账户凭据、实盘持仓和已核验合约范围。
 #[derive(Debug, Default, Clone)]
 pub struct SyncedControlMetadata {
     pub loss_budgets: HashMap<String, rust_decimal::Decimal>,
     pub capital_limits: HashMap<String, rust_decimal::Decimal>,
+    pub paused_new_orders: std::collections::HashSet<String>,
+    pub claimed_accounts: HashMap<String, HashMap<String, String>>,
+    pub account_credentials: HashMap<String, crate::execution::live::SubAccountCredential>,
     pub live_perp_positions: Option<Vec<(ExchangeId, String, rust_decimal::Decimal)>>,
+    pub verified_perps: Vec<(String, ExchangeId, String)>,
 }
 
 fn parse_optional_json_decimal(val: Option<&serde_json::Value>) -> Option<rust_decimal::Decimal> {
@@ -46,7 +50,7 @@ fn parse_optional_json_decimal(val: Option<&serde_json::Value>) -> Option<rust_d
         .or_else(|| v.as_f64().and_then(rust_decimal::Decimal::from_f64_retain))
 }
 
-/// 从控制面同步响应 JSON 中提取策略亏损保护余额、资金分配上限及实盘在途合约持仓。
+/// 提取策略预算、持仓和合约杠杆授权。旧版心跳缺少授权时保留空集合。
 pub fn parse_sync_response_metadata(
     raw_val: serde_json::Value,
 ) -> Result<(WorkerCommandSyncResponse, SyncedControlMetadata), serde_json::Error> {
@@ -64,14 +68,43 @@ pub fn parse_sync_response_metadata(
                     meta.capital_limits.insert(inst_id.to_string(), cap);
                 }
             }
+            if item
+                .get("pause_new_orders")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                meta.paused_new_orders.insert(inst_id.to_string());
+            }
+            if let Some(ca_obj) = item.get("claimed_accounts").and_then(|v| v.as_object()) {
+                let mut cmap = HashMap::new();
+                for (k, v) in ca_obj {
+                    if let Some(acc_id) = v.as_str() {
+                        cmap.insert(k.clone(), acc_id.to_string());
+                    }
+                }
+                if !cmap.is_empty() {
+                    meta.claimed_accounts.insert(inst_id.to_string(), cmap);
+                }
+            }
         }
     }
     if let Some(rt) = raw_val.get("runtime_config") {
+        if let Some(creds_val) = rt.get("account_credentials") {
+            if let Ok(parsed_creds) = serde_json::from_value::<
+                HashMap<String, crate::execution::live::SubAccountCredential>,
+            >(creds_val.clone())
+            {
+                meta.account_credentials = parsed_creds;
+            }
+        }
         let is_live = rt
             .get("execution_mode")
             .and_then(|v| v.as_str())
             .is_some_and(|m| m.eq_ignore_ascii_case("live"));
         if is_live {
+            if let Some(verified) = rt.get("verified_perps") {
+                meta.verified_perps = serde_json::from_value(verified.clone())?;
+            }
             let mut list = Vec::new();
             if let Some(arr) = rt.get("live_perp_positions").and_then(|v| v.as_array()) {
                 for row in arr {
@@ -101,15 +134,20 @@ pub fn parse_sync_response_and_loss_budgets(
     Ok((sync, meta.loss_budgets))
 }
 
-/// 将控制面同步的亏损预算、策略配额上限与交易所真实在途合约仓位应用到工作节点。
+/// 应用最新预算、暂停新单状态、子账户凭据与真实持仓，最后发布本轮合约开仓授权。
 fn apply_synced_control_metadata(node: &WorkerExecutionNode, meta: SyncedControlMetadata) {
     node.sync_lease_loss_budgets(meta.loss_budgets, node.outbox.is_empty());
     node.sync_lease_capital_limits(meta.capital_limits);
+    node.sync_paused_new_order_instances(meta.paused_new_orders);
+    node.sync_lease_claimed_accounts(meta.claimed_accounts);
+    node.credential_vault
+        .sync_sub_accounts(meta.account_credentials);
     if let Some(pos_list) = meta.live_perp_positions {
         node.portfolio.sync_live_perp_positions(&pos_list);
         node.position_mgr
             .reconcile_from_live_perp_positions(&pos_list, &node.store);
     }
+    node.sync_verified_perps(meta.verified_perps);
 }
 
 /// 为发往控制面的内部 RPC 请求附加常量时间节点令牌与 `±30s` 时间窗防重放 `HMAC-SHA-256` 签名头。
@@ -257,7 +295,8 @@ async fn try_register_with_control_plane(
         listen_addr: cfg.listen_addr.clone(),
         worker_shards: cfg.worker_shards,
         venue_latencies: live_latencies,
-        tags: cfg.tags.clone(),
+        // 声明逐腿核验能力，确保混合版本集群不会把未核验合约交给旧节点执行。
+        tags: cfg.tags.iter().cloned().chain(std::iter::once("perp-leverage-v1".into())).collect(),
         binary_version: env!("CARGO_PKG_VERSION").to_string(),
     };
     let resp_res = attach_cluster_hmac_headers(
@@ -791,4 +830,36 @@ fn sync_worker_credentials(
         hyperliquid_secret: rt.hyperliquid_secret.clone(),
         clear_exchange: None,
     });
+}
+
+#[cfg(test)]
+mod leverage_tests {
+    use super::*;
+    use crate::types::{NodeRiskQuota, WorkerNodeStatus, WorkerRuntimeConfigSync};
+    use serde_json::json;
+
+    /// 校验新旧控制面心跳的兼容性，只有实盘响应可授予合约开仓权限。
+    #[test]
+    fn only_live_heartbeats_supply_verified_contracts() {
+        let sync = WorkerCommandSyncResponse {
+            ok: true,
+            node_id: "test-worker".into(),
+            status: WorkerNodeStatus::Online,
+            config_version: 1,
+            node_lease_epoch: 1,
+            lease_expires_at_ms: i64::MAX,
+            drain_requested: false,
+            risk_quota: NodeRiskQuota::default(),
+            assigned_leases: vec![],
+            pending_sim_scenarios: vec![],
+            runtime_config: Some(WorkerRuntimeConfigSync { execution_mode: "live".into(), ..Default::default() }),
+        };
+        let mut raw = serde_json::to_value(sync).unwrap();
+        assert!(parse_sync_response_metadata(raw.clone()).unwrap().1.verified_perps.is_empty());
+        raw["runtime_config"]["verified_perps"] = json!([["funding","binance","ATOM/USDT"]]);
+        let (_, live) = parse_sync_response_metadata(raw.clone()).unwrap();
+        assert_eq!(live.verified_perps, vec![("funding".into(), ExchangeId::Binance, "ATOM/USDT".into())]);
+        raw["runtime_config"]["execution_mode"] = json!("paper");
+        assert!(parse_sync_response_metadata(raw).unwrap().1.verified_perps.is_empty());
+    }
 }

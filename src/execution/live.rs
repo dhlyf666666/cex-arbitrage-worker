@@ -1,5 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
+use std::future::Future;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -296,9 +297,29 @@ pub struct UpdateCredentialsPayload {
     pub clear_exchange: Option<ExchangeId>,
 }
 
+/// 控制面下发的单个实盘子账户独立签名凭据。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubAccountCredential {
+    pub account_id: String,
+    pub exchange: ExchangeId,
+    #[serde(default)]
+    pub is_testnet: bool,
+    pub api_key: String,
+    pub api_secret: String,
+    #[serde(default)]
+    pub passphrase: String,
+    #[serde(default)]
+    pub clock_offset_ms: i64,
+}
+
+tokio::task_local! {
+    static SCOPED_LEASE_ACCOUNTS: HashMap<ExchangeId, String>;
+}
+
 #[derive(Clone)]
 pub struct CredentialVault {
     inner: Arc<RwLock<ExchangeCredentials>>,
+    sub_accounts: Arc<RwLock<HashMap<String, SubAccountCredential>>>,
 }
 
 impl Default for CredentialVault {
@@ -311,11 +332,124 @@ impl CredentialVault {
     pub fn from_env() -> Self {
         Self {
             inner: Arc::new(RwLock::new(ExchangeCredentials::from_env())),
+            sub_accounts: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
+    /// 同步控制面分配给当前工作节点的子账户凭据字典。
+    pub fn sync_sub_accounts(&self, accounts: HashMap<String, SubAccountCredential>) {
+        *self.sub_accounts.write() = accounts;
+    }
+
+    /// 在指定异步执行上下文中绑定当前策略租约抢占到的交易所子账户映射。
+    pub async fn with_scoped_accounts<F, T>(
+        &self,
+        scoped: HashMap<ExchangeId, String>,
+        fut: F,
+    ) -> T
+    where
+        F: Future<Output = T>,
+    {
+        if scoped.is_empty() {
+            fut.await
+        } else {
+            SCOPED_LEASE_ACCOUNTS.scope(scoped, fut).await
+        }
+    }
+
+    /// 判断当前异步任务在指定交易所上是否切换到了不同于默认主凭据的独立子账户（若是则走独立签名 REST 通道）。
+    pub fn has_scoped_subaccount_override(&self, ex: ExchangeId) -> bool {
+        SCOPED_LEASE_ACCOUNTS
+            .try_with(|map| {
+                let Some(acc_id) = map.get(&ex) else {
+                    return false;
+                };
+                let subs = self.sub_accounts.read();
+                let Some(sub) = subs.get(acc_id) else {
+                    return false;
+                };
+                let base = self.inner.read();
+                let primary_key = match ex {
+                    ExchangeId::Binance => base.binance_key.as_deref(),
+                    ExchangeId::Okx => base.okx_key.as_deref(),
+                    ExchangeId::Bybit => base.bybit_key.as_deref(),
+                    ExchangeId::Astralx => base.astralx_key.as_deref(),
+                    ExchangeId::Hotcoin => base.hotcoin_key.as_deref(),
+                    ExchangeId::Hyperliquid => base.hyperliquid_key.as_deref(),
+                };
+                primary_key != Some(sub.api_key.as_str())
+            })
+            .unwrap_or(false)
+    }
+
     pub fn get(&self) -> ExchangeCredentials {
-        self.inner.read().clone()
+        let mut creds = self.inner.read().clone();
+        let _ = SCOPED_LEASE_ACCOUNTS.try_with(|map| {
+            let subs = self.sub_accounts.read();
+            for (&ex, acc_id) in map {
+                let Some(sub) = subs.get(acc_id) else {
+                    continue;
+                };
+                let non_empty = |s: &str| {
+                    let t = s.trim();
+                    (!t.is_empty()).then(|| t.to_string())
+                };
+                match ex {
+                    ExchangeId::Binance => {
+                        if let Some(k) = non_empty(&sub.api_key) {
+                            creds.binance_key = Some(k);
+                        }
+                        if let Some(s) = non_empty(&sub.api_secret) {
+                            creds.binance_secret = Some(s);
+                        }
+                    }
+                    ExchangeId::Okx => {
+                        if let Some(k) = non_empty(&sub.api_key) {
+                            creds.okx_key = Some(k);
+                        }
+                        if let Some(s) = non_empty(&sub.api_secret) {
+                            creds.okx_secret = Some(s);
+                        }
+                        if let Some(p) = non_empty(&sub.passphrase) {
+                            creds.okx_passphrase = Some(p);
+                        }
+                    }
+                    ExchangeId::Bybit => {
+                        if let Some(k) = non_empty(&sub.api_key) {
+                            creds.bybit_key = Some(k);
+                        }
+                        if let Some(s) = non_empty(&sub.api_secret) {
+                            creds.bybit_secret = Some(s);
+                        }
+                    }
+                    ExchangeId::Astralx => {
+                        if let Some(k) = non_empty(&sub.api_key) {
+                            creds.astralx_key = Some(k);
+                        }
+                        if let Some(s) = non_empty(&sub.api_secret) {
+                            creds.astralx_secret = Some(s);
+                        }
+                    }
+                    ExchangeId::Hotcoin => {
+                        if let Some(k) = non_empty(&sub.api_key) {
+                            creds.hotcoin_key = Some(k);
+                        }
+                        if let Some(s) = non_empty(&sub.api_secret) {
+                            creds.hotcoin_secret = Some(s);
+                        }
+                    }
+                    ExchangeId::Hyperliquid => {
+                        if let Some(k) = non_empty(&sub.api_key) {
+                            creds.hyperliquid_key = Some(k);
+                        }
+                        if let Some(s) = non_empty(&sub.api_secret) {
+                            creds.hyperliquid_secret = Some(s);
+                        }
+                    }
+                }
+            }
+        });
+        creds
     }
 
     pub fn masked_status(&self) -> CredentialsStatusSnapshot {
@@ -554,8 +688,13 @@ impl LiveRestExecutor {
 
     async fn place_binance(&self, raw_req: &OrderRequest) -> Result<(String, Decimal, Decimal)> {
         let req = self.quantize_binance_order_request(raw_req).await?;
-        if let Some(ws_res) = self.ws_trade.try_place_order(&req).await {
-            return ws_res;
+        if !self
+            .vault
+            .has_scoped_subaccount_override(ExchangeId::Binance)
+        {
+            if let Some(ws_res) = self.ws_trade.try_place_order(&req).await {
+                return ws_res;
+            }
         }
         let creds = self.vault.get();
         let api_key = creds
@@ -672,8 +811,10 @@ impl LiveRestExecutor {
     }
 
     async fn place_okx(&self, req: &OrderRequest) -> Result<(String, Decimal, Decimal)> {
-        if let Some(ws_res) = self.ws_trade.try_place_order(req).await {
-            return ws_res;
+        if !self.vault.has_scoped_subaccount_override(ExchangeId::Okx) {
+            if let Some(ws_res) = self.ws_trade.try_place_order(req).await {
+                return ws_res;
+            }
         }
         let creds = self.vault.get();
         let api_key = creds.okx_key.as_deref().context("missing OKX_API_KEY")?;
@@ -768,8 +909,10 @@ impl LiveRestExecutor {
     }
 
     async fn place_bybit(&self, req: &OrderRequest) -> Result<(String, Decimal, Decimal)> {
-        if let Some(ws_res) = self.ws_trade.try_place_order(req).await {
-            return ws_res;
+        if !self.vault.has_scoped_subaccount_override(ExchangeId::Bybit) {
+            if let Some(ws_res) = self.ws_trade.try_place_order(req).await {
+                return ws_res;
+            }
         }
         let creds = self.vault.get();
         let api_key = creds

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -33,7 +33,7 @@ use crate::runtime::ClusterRuntime;
 use crate::strategy::StrategyEngine;
 use crate::types::{
     cross_exchange_legs_match_roles, ArbitrageOpportunity, ExecutionStatus, NodeRole,
-    StrategyAssignmentLease, StrategyKind,
+    ExchangeId, InstrumentType, StrategyAssignmentLease, StrategyKind,
 };
 
 const DEDUP_WINDOW_QUANT_XS_MS: i64 = 180_000;
@@ -145,6 +145,9 @@ pub fn lease_matches_opportunity(
     opp.net_edge_bps >= lease.min_net_spread_bps
 }
 
+/// 实盘合约开仓授权索引，按策略、交易所、币对逐级匹配。
+type VerifiedPerps = HashMap<String, HashMap<ExchangeId, HashSet<String>>>;
+
 /// High-Frequency Multi-Shard Execution Node (`arb-worker`).
 /// Runs direct exchange WebSocket feeds -> O(1) InvertedSymbolIndex -> ConflatingShardMailboxes
 /// -> catch_unwind Strategy Sandboxes -> Concurrent Dual-Leg OMS & Auto-Rollback in ~0.1µs in-memory.
@@ -170,6 +173,9 @@ pub struct WorkerExecutionNode {
     pub outbox: ResilientOutbox,
     pub observability: crate::observability::WorkerObservability,
     leased_instances: Arc<RwLock<Option<Vec<StrategyAssignmentLease>>>>,
+    verified_perps: Arc<RwLock<VerifiedPerps>>,
+    paused_new_order_instances: Arc<RwLock<HashSet<String>>>,
+    lease_claimed_accounts: Arc<RwLock<HashMap<String, HashMap<String, String>>>>,
     lease_loss_budgets: Arc<RwLock<HashMap<String, Decimal>>>,
     lease_capital_limits: Arc<RwLock<HashMap<String, Decimal>>>,
     lease_window_pnl: Arc<RwLock<HashMap<String, Decimal>>>,
@@ -272,6 +278,9 @@ impl WorkerExecutionNode {
             outbox: ResilientOutbox::new(512),
             observability: crate::observability::WorkerObservability::new(),
             leased_instances: Arc::new(RwLock::new(None)),
+            verified_perps: Arc::default(),
+            paused_new_order_instances: Arc::new(RwLock::new(HashSet::new())),
+            lease_claimed_accounts: Arc::new(RwLock::new(HashMap::new())),
             lease_loss_budgets: Arc::new(RwLock::new(HashMap::new())),
             lease_capital_limits: Arc::new(RwLock::new(HashMap::new())),
             lease_window_pnl: Arc::new(RwLock::new(HashMap::new())),
@@ -307,8 +316,74 @@ impl WorkerExecutionNode {
         Self::new(ConfigManager::new_in_memory(cfg))
     }
 
+    /// 按最新核验清单整体替换开仓授权，移除已停用、核验失败或被删除的币对。
+    pub(crate) fn sync_verified_perps(&self, verified: Vec<(String, ExchangeId, String)>) {
+        let mut index = VerifiedPerps::new();
+        for (instance, exchange, symbol) in verified {
+            index.entry(instance).or_default().entry(exchange).or_default().insert(symbol);
+        }
+        *self.verified_perps.write() = index;
+    }
+
+    /// 同步处于「暂停新单 · 仅维护存量」模式的策略实例集合。
+    pub fn sync_paused_new_order_instances(&self, paused_ids: HashSet<String>) {
+        *self.paused_new_order_instances.write() = paused_ids;
+    }
+
+    /// 判断指定策略租约是否已开启「暂停新单 · 仅维护存量」开关。
+    pub fn is_lease_new_orders_paused(&self, instance_id: &str) -> bool {
+        self.paused_new_order_instances.read().contains(instance_id)
+    }
+
+    /// 同步控制面账户池为各策略分配的 `"exchange:symbol" -> "account_id"` 路由映射。
+    pub fn sync_lease_claimed_accounts(
+        &self,
+        claimed: HashMap<String, HashMap<String, String>>,
+    ) {
+        *self.lease_claimed_accounts.write() = claimed;
+    }
+
+    fn resolve_scoped_accounts_for_opp(
+        &self,
+        instance_id: &str,
+        opp: &ArbitrageOpportunity,
+    ) -> HashMap<ExchangeId, String> {
+        let guard = self.lease_claimed_accounts.read();
+        let Some(map) = guard.get(instance_id) else {
+            return HashMap::new();
+        };
+        let mut out = HashMap::new();
+        for leg in &opp.legs {
+            let exact_key = format!("{}:{}", leg.exchange.as_str(), leg.symbol);
+            let wildcard_key = format!("{}:*", leg.exchange.as_str());
+            if let Some(acc_id) = map.get(&exact_key).or_else(|| map.get(&wildcard_key)) {
+                out.insert(leg.exchange, acc_id.clone());
+            }
+        }
+        out
+    }
+
+    /// 对整组新订单逐腿核验，跨币对或跨所的任一永续腿缺失授权时拦截整组。
+    fn permits_perp_entry(&self, instance: &str, opp: &ArbitrageOpportunity) -> bool {
+        if opp.legs.iter().all(|leg| leg.instrument == InstrumentType::Spot) {
+            return true;
+        }
+        if !self.fencer.is_lease_valid(Utc::now().timestamp_millis()) {
+            return false;
+        }
+        let index = self.verified_perps.read();
+        let venues = index.get(instance);
+        opp.legs.iter().filter(|leg| leg.instrument == InstrumentType::Perp).all(|leg| {
+            venues.and_then(|v| v.get(&leg.exchange)).is_some_and(|symbols| symbols.contains(&leg.symbol))
+        })
+    }
+
+    /// 替换策略租约，切换凭据和配置期间撤销上一轮合约授权。
     pub fn set_leased_instances(&self, leases: Vec<StrategyAssignmentLease>) {
+        self.verified_perps.write().clear();
         if leases.is_empty() {
+            self.paused_new_order_instances.write().clear();
+            self.lease_claimed_accounts.write().clear();
             self.lease_loss_budgets.write().clear();
             self.lease_capital_limits.write().clear();
             self.lease_window_pnl.write().clear();
@@ -505,6 +580,11 @@ impl WorkerExecutionNode {
                 continue;
             }
 
+            // 数量对齐可能等待交易所响应，发单前使用最新心跳授权重新确认所有永续腿。
+            if self.config_mgr.get_arc().execution_mode == crate::config::ExecutionMode::Live && !self.permits_perp_entry(live_tag, &opp) {
+                warn!(instance = live_tag, route = %opp.route_key, "实盘信号被拦截：合约杠杆尚未核验");
+                continue;
+            }
             live_exec_attempts += 1;
             info!(
                 instance = live_tag,
@@ -513,7 +593,11 @@ impl WorkerExecutionNode {
                 notional_usd = %opp.notional_usd,
                 "实盘信号通过全部门禁，开始下发真实订单"
             );
-            let report = self.coordinator.execute_opportunity(&opp).await;
+            let scoped_accounts = self.resolve_scoped_accounts_for_opp(live_tag, &opp);
+            let report = self
+                .credential_vault
+                .with_scoped_accounts(scoped_accounts, self.coordinator.execute_opportunity(&opp))
+                .await;
             self.record_executed_opportunity_outcome(
                 &opp,
                 report,
@@ -649,7 +733,8 @@ impl WorkerExecutionNode {
             return Ok(None);
         };
         let Some(lease) = leases.iter().find(|l| {
-            lease_matches_opportunity(l, opp)
+            !self.is_lease_new_orders_paused(&l.instance_id)
+                && lease_matches_opportunity(l, opp)
                 && matches!(l.stage_key.as_str(), "canary_live" | "production_live")
         }) else {
             return Err(());
@@ -957,5 +1042,98 @@ impl WorkerExecutionNode {
             panics = self.observability.runtime_panics_total() + sb_panics,
             lagged = self.observability.broadcast_lagged_total(),
         )
+    }
+}
+
+#[cfg(test)]
+mod leverage_tests {
+    use super::*;
+    use crate::types::{PlannedLeg, Side};
+
+    /// 两腿必须同时命中策略、币对和交易所，租约撤销后拒绝旧合约授权，纯现货不受影响。
+    #[test]
+    fn all_perp_legs_require_current_grants() {
+        let node = WorkerExecutionNode::from_system_config(SystemConfig::paper_sandbox_default());
+        node.fencer.acquire_or_renew(1, i64::MAX);
+        let instance = "funding";
+        let leg = |exchange, symbol: &str| PlannedLeg {
+            exchange,
+            symbol: symbol.into(),
+            instrument: InstrumentType::Perp,
+            leg_index: 0,
+            side: Side::Buy,
+            expected_price: Decimal::ONE,
+            quantity: Decimal::ONE,
+        };
+        let mut opp = ArbitrageOpportunity {
+            id: uuid::Uuid::new_v4(),
+            strategy: StrategyKind::FundingRate,
+            route_key: "cross_funding:ATOM".into(),
+            summary: String::new(),
+            gross_edge_bps: Decimal::ZERO,
+            estimated_fees_bps: Decimal::ZERO,
+            net_edge_bps: Decimal::ZERO,
+            notional_usd: Decimal::ONE,
+            expected_profit_usd: Decimal::ZERO,
+            annualized_yield_pct: None,
+            legs: vec![leg(ExchangeId::Binance, "ATOM/USDT"), leg(ExchangeId::Hyperliquid, "ATOM/USDT")],
+            detected_at_ms: 0,
+        };
+        let first = (instance.into(), ExchangeId::Binance, "ATOM/USDT".into());
+        let second = (instance.into(), ExchangeId::Hyperliquid, "ATOM/USDT".into());
+        node.sync_verified_perps(vec![first.clone()]);
+        assert!(!node.permits_perp_entry(instance, &opp));
+        node.sync_verified_perps(vec![first, second]);
+        assert!(node.permits_perp_entry(instance, &opp));
+        assert!(!node.permits_perp_entry("other", &opp));
+        opp.legs[1].symbol = "WIF/USDT".into();
+        assert!(!node.permits_perp_entry(instance, &opp));
+        opp.legs[1].instrument = InstrumentType::Spot;
+        assert!(node.permits_perp_entry(instance, &opp));
+        node.fencer.fence_immediately();
+        assert!(!node.permits_perp_entry(instance, &opp));
+        node.fencer.acquire_or_renew(2, i64::MAX);
+        node.set_leased_instances(Vec::new());
+        assert!(!node.permits_perp_entry(instance, &opp));
+        opp.legs[0].instrument = InstrumentType::Spot;
+        assert!(node.permits_perp_entry(instance, &opp));
+    }
+
+    /// 验证「暂停新单」拦截新开仓且子账户上下文按异步任务隔离路由凭据。
+    #[tokio::test]
+    async fn pause_new_orders_and_task_local_subaccount_routing_work() {
+        let node = WorkerExecutionNode::from_system_config(SystemConfig::paper_sandbox_default());
+        node.sync_paused_new_order_instances(HashSet::from(["funding".to_string()]));
+        assert!(node.is_lease_new_orders_paused("funding"));
+        assert!(!node.is_lease_new_orders_paused("maker"));
+
+        node.credential_vault.sync_sub_accounts(HashMap::from([(
+            "bn-sub1".to_string(),
+            crate::execution::live::SubAccountCredential {
+                account_id: "bn-sub1".to_string(),
+                exchange: ExchangeId::Binance,
+                is_testnet: false,
+                api_key: "sub1-key".to_string(),
+                api_secret: "sub1-sec".to_string(),
+                passphrase: String::new(),
+                clock_offset_ms: 0,
+            },
+        )]));
+        let scoped = HashMap::from([(ExchangeId::Binance, "bn-sub1".to_string())]);
+        let (k, is_sub) = node
+            .credential_vault
+            .with_scoped_accounts(scoped, async {
+                (
+                    node.credential_vault.get().binance_key,
+                    node.credential_vault
+                        .has_scoped_subaccount_override(ExchangeId::Binance),
+                )
+            })
+            .await;
+        assert_eq!(k.as_deref(), Some("sub1-key"));
+        assert!(is_sub);
+        assert!(!node
+            .credential_vault
+            .has_scoped_subaccount_override(ExchangeId::Binance));
     }
 }
