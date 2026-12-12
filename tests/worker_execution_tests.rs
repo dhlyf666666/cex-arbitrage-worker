@@ -583,7 +583,7 @@ fn test_non_vip_ws_trade_frames_and_http_prewarm_targets() {
     let bn_frame =
         build_binance_ws_order_frame("req-bn-1", &req_spot, "bn_key", "bn_sec", 1752974767000);
     assert_eq!(bn_frame["method"], "order.place");
-    let expected_sorted = "apiKey=bn_key&newClientOrderId=arb-test-0001&quantity=0.05&recvWindow=5000&side=BUY&symbol=BTCUSDT&timestamp=1752974767000&type=MARKET";
+    let expected_sorted = "apiKey=bn_key&newClientOrderId=arb-test-0001&newOrderRespType=RESULT&quantity=0.05&recvWindow=5000&side=BUY&symbol=BTCUSDT&timestamp=1752974767000&type=MARKET";
     assert_eq!(
         bn_frame["params"]["signature"].as_str().unwrap(),
         sign_binance_query("bn_sec", expected_sorted)
@@ -740,7 +740,7 @@ fn test_expanded_non_vip_algorithms_perp_spatial_maker_taker_zscore_funding_and_
     assert!(lease_matches_opportunity(&perp_lease, perp_opp));
     assert!(!lease_matches_opportunity(&perp_lease, maker_opp));
 
-    // 2. Cross-Venue Perp-Perp Funding Differential: Bybit -2.16 bps + Hotcoin +1.71 bps = +3.87 bps/8h
+    // 2. Cross-Venue Perp-Perp Funding Differential: Bybit -3.20 bps + Hotcoin +2.40 bps = +5.60 bps/8h (clears 2x round-trip fees)
     store.update_book(mk_book(
         ExchangeId::Bybit,
         "ARB/USDT",
@@ -751,7 +751,7 @@ fn test_expanded_non_vip_algorithms_perp_spatial_maker_taker_zscore_funding_and_
     store.update_funding(FundingRateTick {
         exchange: ExchangeId::Bybit,
         symbol: "ARB/USDT".to_string(),
-        funding_rate: dec!(-0.000216),
+        funding_rate: dec!(-0.000320),
         mark_price: dec!(1.0001),
         index_price: dec!(1.0000),
         next_funding_time_ms: now + 3_600_000,
@@ -761,7 +761,7 @@ fn test_expanded_non_vip_algorithms_perp_spatial_maker_taker_zscore_funding_and_
     store.update_funding(FundingRateTick {
         exchange: ExchangeId::Hotcoin,
         symbol: "ARB/USDT".to_string(),
-        funding_rate: dec!(0.000171),
+        funding_rate: dec!(0.000240),
         mark_price: dec!(1.0000),
         index_price: dec!(1.0000),
         next_funding_time_ms: now + 3_600_000,
@@ -1647,4 +1647,96 @@ fn test_worker_hyperliquid_onchain_liquidation_cascade() {
         "Worker QuantAlphaEngine must emit quant_hl_cascade signal after OI cascade flush, got {:?}",
         quant_opps.iter().map(|o| &o.route_key).collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn test_worker_per_lease_loss_budget_parsing_and_sub_heartbeat_cutoff() {
+    use cex_arbitrage_worker::agent::parse_sync_response_and_loss_budgets;
+
+    let raw = serde_json::json!({
+        "ok": true,
+        "node_id": "worker-tyo-prod-01",
+        "status": "online",
+        "config_version": 1,
+        "node_lease_epoch": 7,
+        "lease_expires_at_ms": Utc::now().timestamp_millis() + 10_000,
+        "drain_requested": false,
+        "assigned_leases": [
+            {
+                "instance_id": "strat-a-guarded",
+                "strategy_name": "Guarded Live Strategy A",
+                "archetype_key": "perp_spatial_taker",
+                "stage_key": "production_live",
+                "assigned_node_id": "worker-tyo-prod-01",
+                "pinned_node_id": null,
+                "placement_policy": "latency_affinity",
+                "primary_venue_affinity": "binance",
+                "lease_epoch": 7,
+                "lease_expires_at_ms": Utc::now().timestamp_millis() + 10_000,
+                "symbols": ["ETH/USDT"],
+                "allowed_exchanges": ["binance", "hyperliquid"],
+                "depth_tier_key": "l2_top5",
+                "min_net_spread_bps": "6.0",
+                "order_notional_usd": "50.0",
+                "enabled": true,
+                "max_loss_usd": "12.00",
+                "remaining_loss_budget_usd": "5.00"
+            },
+            {
+                "instance_id": "strat-b-unlimited",
+                "strategy_name": "Unlimited Live Strategy B",
+                "archetype_key": "perp_spatial_taker",
+                "stage_key": "production_live",
+                "assigned_node_id": "worker-tyo-prod-01",
+                "pinned_node_id": null,
+                "placement_policy": "latency_affinity",
+                "primary_venue_affinity": "binance",
+                "lease_epoch": 7,
+                "lease_expires_at_ms": Utc::now().timestamp_millis() + 10_000,
+                "symbols": ["BTC/USDT"],
+                "allowed_exchanges": ["binance", "okx"],
+                "depth_tier_key": "l2_top5",
+                "min_net_spread_bps": "6.0",
+                "order_notional_usd": "50.0",
+                "enabled": true,
+                "max_loss_usd": "0",
+                "remaining_loss_budget_usd": null
+            }
+        ],
+        "risk_quota": {
+            "max_order_notional_usd": "500.0",
+            "allocated_exposure_quota_usd": "2000.0",
+            "allocated_drawdown_budget_usd": "100.0",
+            "global_trading_paused": false,
+            "global_kill_switch": false,
+            "global_kill_reason": null
+        }
+    });
+
+    let (sync, budgets) =
+        parse_sync_response_and_loss_budgets(raw).expect("parse sync response and budgets");
+    assert_eq!(sync.assigned_leases.len(), 2);
+    assert_eq!(budgets.get("strat-a-guarded"), Some(&dec!(5.00)));
+    assert!(!budgets.contains_key("strat-b-unlimited"));
+
+    let node = WorkerExecutionNode::from_system_config(SystemConfig::paper_sandbox_default());
+    node.sync_lease_loss_budgets(budgets, true);
+    assert!(!node.is_lease_loss_budget_exhausted("strat-a-guarded"));
+    assert!(!node.is_lease_loss_budget_exhausted("strat-b-unlimited"));
+
+    // Strategy A loses $3.20 -> remaining $1.80 -> still allowed
+    node.record_lease_window_pnl("strat-a-guarded", dec!(-3.20));
+    assert!(!node.is_lease_loss_budget_exhausted("strat-a-guarded"));
+
+    // Strategy A loses another $2.00 -> total window loss -$5.20 >= $5.00 budget -> immediately cut off!
+    node.record_lease_window_pnl("strat-a-guarded", dec!(-2.00));
+    assert!(node.is_lease_loss_budget_exhausted("strat-a-guarded"));
+    // Strategy B remains unaffected!
+    assert!(!node.is_lease_loss_budget_exhausted("strat-b-unlimited"));
+
+    // Control-plane re-arm sync resets window PnL when outbox is flushed
+    let mut rearmed = std::collections::HashMap::new();
+    rearmed.insert("strat-a-guarded".to_string(), dec!(12.00));
+    node.sync_lease_loss_budgets(rearmed, true);
+    assert!(!node.is_lease_loss_budget_exhausted("strat-a-guarded"));
 }

@@ -36,6 +36,16 @@ use crate::types::{
     StrategyAssignmentLease, StrategyKind,
 };
 
+const DEDUP_WINDOW_QUANT_XS_MS: i64 = 180_000;
+const DEDUP_WINDOW_QUANT_BREAKOUT_MS: i64 = 60_000;
+const DEDUP_WINDOW_QUANT_HL_CASCADE_MS: i64 = 45_000;
+const DEDUP_WINDOW_QUANT_OBI_MS: i64 = 20_000;
+const DEDUP_WINDOW_FUNDING_MS: i64 = 120_000;
+const DEDUP_WINDOW_SPATIAL_MS: i64 = 1_500;
+const CANARY_LIVE_MAX_NOTIONAL_USD: i64 = 250;
+const MAX_LIVE_EXECUTIONS_PER_BATCH: usize = 2;
+const MAX_OUTBOX_LOGGED_OPPS_PER_BATCH: usize = 8;
+
 /// 校验分布式租约是否与候选套利信号在「具体算法前缀 × 交易币对 × 交易所角色 × 净利门槛」四维完全匹配。
 pub fn lease_matches_opportunity(
     lease: &StrategyAssignmentLease,
@@ -157,6 +167,8 @@ pub struct WorkerExecutionNode {
     pub outbox: ResilientOutbox,
     pub observability: crate::observability::WorkerObservability,
     leased_instances: Arc<RwLock<Option<Vec<StrategyAssignmentLease>>>>,
+    lease_loss_budgets: Arc<RwLock<HashMap<String, Decimal>>>,
+    lease_window_pnl: Arc<RwLock<HashMap<String, Decimal>>>,
     paused: Arc<AtomicBool>,
     active_ws_streams: Arc<AtomicUsize>,
     ticks_processed: Arc<AtomicU64>,
@@ -256,6 +268,8 @@ impl WorkerExecutionNode {
             outbox: ResilientOutbox::new(512),
             observability: crate::observability::WorkerObservability::new(),
             leased_instances: Arc::new(RwLock::new(None)),
+            lease_loss_budgets: Arc::new(RwLock::new(HashMap::new())),
+            lease_window_pnl: Arc::new(RwLock::new(HashMap::new())),
             paused: Arc::new(AtomicBool::new(false)),
             active_ws_streams: Arc::new(AtomicUsize::new(active_streams_init)),
             ticks_processed,
@@ -289,7 +303,46 @@ impl WorkerExecutionNode {
     }
 
     pub fn set_leased_instances(&self, leases: Vec<StrategyAssignmentLease>) {
+        if leases.is_empty() {
+            self.lease_loss_budgets.write().clear();
+            self.lease_window_pnl.write().clear();
+        }
         *self.leased_instances.write() = Some(leases);
+    }
+
+    /// 同步控制面下发的各策略剩余亏损保护预算；若本地遥测发件箱已清空，则一并重置心跳窗口内累计盈亏。
+    pub fn sync_lease_loss_budgets(
+        &self,
+        budgets: HashMap<String, Decimal>,
+        reset_window_pnl: bool,
+    ) {
+        *self.lease_loss_budgets.write() = budgets;
+        if reset_window_pnl {
+            self.lease_window_pnl.write().clear();
+        }
+    }
+
+    /// 判断指定策略实例在当前心跳窗口内的剩余亏损保护预算是否已耗尽（未开启保护的策略返回 `false`）。
+    pub fn is_lease_loss_budget_exhausted(&self, instance_id: &str) -> bool {
+        let Some(&budget) = self.lease_loss_budgets.read().get(instance_id) else {
+            return false;
+        };
+        let window_pnl = self
+            .lease_window_pnl
+            .read()
+            .get(instance_id)
+            .copied()
+            .unwrap_or(Decimal::ZERO);
+        (budget + window_pnl) <= Decimal::ZERO
+    }
+
+    /// 记录指定策略在当前心跳周期内的本地成交盈亏增量，用于亚秒级单策略亏损熔断拦截。
+    pub fn record_lease_window_pnl(&self, instance_id: &str, pnl_delta: Decimal) {
+        let mut guard = self.lease_window_pnl.write();
+        let entry = guard
+            .entry(instance_id.to_string())
+            .or_insert(Decimal::ZERO);
+        *entry += pnl_delta;
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -380,206 +433,41 @@ impl WorkerExecutionNode {
             .store(leased_symbols.len() * venue_cnt, Ordering::Relaxed);
     }
 
-    /// Evaluates a dirty symbol batch drained from a single consistent-hash `ConflatingShardMailbox`.
+    /// 评估单个一致性哈希分片邮箱排出的脏币对批次，在通过租约与单策略亏损预算门禁后并发执行套利订单。
     pub async fn evaluate_dirty_batch(&self, dirty_symbols: &[String]) {
         if dirty_symbols.is_empty() {
             return;
         }
         let now_ms = Utc::now().timestamp_millis();
-        let cfg = self.config_mgr.get_arc();
-        let (mut opps, _panics) = self.strategy_engine.scan_dirty_batch_sandboxed(
-            dirty_symbols,
-            &self.cluster,
-            &cfg.strategies.triangular.cycles,
-            &self.store,
-            Some(&self.portfolio),
-            now_ms,
-        );
-
         let active_leases_opt = self.leased_instances.read().clone();
-        let quant_universe: Vec<String> = match active_leases_opt.as_ref() {
-            Some(leases) if !leases.is_empty() => {
-                let mut syms = Vec::new();
-                for l in leases.iter().filter(|l| l.enabled) {
-                    for s in &l.symbols {
-                        if s.ends_with("/USDT") && !syms.contains(s) {
-                            syms.push(s.clone());
-                        }
-                    }
-                }
-                syms
-            }
-            _ => cfg.symbols.clone(),
-        };
-        if let Some((feature_snaps, quant_signals)) =
-            self.quant_engine
-                .poll_cycle(&quant_universe, &self.store, &cfg.exchanges, now_ms)
-        {
-            self.feature_collector
-                .ingest_snapshots(&feature_snaps, now_ms);
-            opps.extend(quant_signals);
-        }
-
-        if let Some(ref leases) = active_leases_opt {
-            opps.retain(|o| leases.iter().any(|l| lease_matches_opportunity(l, o)));
-        }
-
-        // 在分布式集群租约模式下，按策略时间尺度去重：价差类 1.5s，资金费率 120s，量化截面 180s，量化突破 60s，量化微观反转 20s
-        if active_leases_opt.is_some() {
-            let mut dedup = self.signal_dedup.lock();
-            opps.retain(|o| {
-                let (win_ms, jump_bps) = if o.route_key.starts_with("quant_xs:") {
-                    (180_000i64, dec!(4.0))
-                } else if o.route_key.starts_with("quant_breakout:")
-                    || o.route_key.starts_with("quant_ml:")
-                {
-                    (60_000i64, dec!(3.5))
-                } else if o.route_key.starts_with("quant_hl_cascade:") {
-                    (45_000i64, dec!(3.0))
-                } else if o.route_key.starts_with("quant_obi:") {
-                    (20_000i64, dec!(2.5))
-                } else if o.strategy == StrategyKind::FundingRate {
-                    (120_000i64, dec!(3.0))
-                } else {
-                    (1_500i64, dec!(0.5))
-                };
-                if let Some(&(prev_ms, prev_bps)) = dedup.get(&o.route_key) {
-                    if now_ms.saturating_sub(prev_ms) < win_ms
-                        && (o.net_edge_bps - prev_bps) < jump_bps
-                    {
-                        return false;
-                    }
-                }
-                dedup.insert(o.route_key.clone(), (now_ms, o.net_edge_bps));
-                true
-            });
-        }
-
+        let opps =
+            self.collect_candidate_opportunities(dirty_symbols, &active_leases_opt, now_ms);
         if opps.is_empty() {
             return;
         }
 
-        self.opportunities_detected
-            .fetch_add(opps.len() as u64, Ordering::Relaxed);
-        for opp in opps.iter().take(8) {
-            info!(
-                strategy = ?opp.strategy,
-                route = %opp.route_key,
-                net_edge_bps = %opp.net_edge_bps,
-                expected_profit_usd = %opp.expected_profit_usd,
-                "arb-worker 捕获到符合租约条件的实时套利/量化信号"
-            );
-            self.quant_engine.record_accepted_quant_signal(opp);
-            if self.outbox.enqueue_opportunity(opp.clone())
-                && tokio::runtime::Handle::try_current().is_ok()
-            {
-                spawn_worker_decay_probe(self.outbox.clone(), opp.clone(), self.store.clone());
-            }
-        }
-
+        self.enqueue_detected_opportunities(&opps);
         if self.is_paused() {
             return;
         }
 
-        // 遍历全部候选信号并优先匹配实盘租约，避免同 tick 中多个影子观察信号占满前 2 个名额导致实盘信号被丢弃
         let mut live_exec_attempts: usize = 0;
         for mut opp in opps {
-            if live_exec_attempts >= 2 {
+            if live_exec_attempts >= MAX_LIVE_EXECUTIONS_PER_BATCH {
                 break;
             }
-            let matched_live_id: Option<String> = if let Some(ref leases) = active_leases_opt {
-                let live_lease = leases.iter().find(|l| {
-                    lease_matches_opportunity(l, &opp)
-                        && matches!(l.stage_key.as_str(), "canary_live" | "production_live")
-                });
-                let Some(lease) = live_lease else {
-                    // ShadowPaper / Backtest lease: signal recorded in telemetry outbox, 0 orders placed
-                    continue;
-                };
-                let cap_250 = Decimal::new(250, 0);
-                let target_usd = if lease.stage_key == "canary_live" {
-                    if lease.order_notional_usd > Decimal::ZERO {
-                        lease.order_notional_usd.min(cap_250)
-                    } else {
-                        cap_250
-                    }
-                } else if lease.order_notional_usd > Decimal::ZERO {
-                    lease.order_notional_usd
-                } else {
-                    opp.notional_usd
-                };
-                if target_usd > Decimal::ZERO && opp.notional_usd > Decimal::ZERO {
-                    let scale = target_usd / opp.notional_usd;
-                    opp.notional_usd = target_usd.round_dp(2);
-                    opp.expected_profit_usd = (opp.expected_profit_usd * scale).round_dp(4);
-                    for leg in &mut opp.legs {
-                        leg.quantity = (leg.quantity * scale).round_dp(6);
-                    }
-                }
-                Some(lease.instance_id.clone())
-            } else {
-                None
-            };
-
-            let live_tag = matched_live_id.as_deref().unwrap_or("unleased");
-            // 实盘安全保护：禁止将链上高延迟交易所（Hyperliquid ~600ms）作为 Maker 被动挂单腿，避免被快所（Binance）持续逆向选择（毒流）反杀
-            if cfg.execution_mode == crate::config::ExecutionMode::Live
-                && opp.route_key.starts_with("maker_taker:")
-                && opp
-                    .legs
-                    .first()
-                    .is_some_and(|l| l.exchange == crate::types::ExchangeId::Hyperliquid)
-            {
-                warn!(
-                    instance = live_tag,
-                    route = %opp.route_key,
-                    net_edge_bps = %opp.net_edge_bps,
-                    "实盘信号被拦截：Hyperliquid 链上回报延迟高，禁止作为 Maker 被动挂单腿防逆向选择亏损"
-                );
+            let Ok(matched_live_id) =
+                self.resolve_live_lease_and_scale(&mut opp, &active_leases_opt)
+            else {
                 continue;
-            }
+            };
+            let live_tag = matched_live_id.as_deref().unwrap_or("unleased");
             let is_lifecycle_pos = opp.strategy == StrategyKind::FundingRate
                 || opp.route_key.starts_with("basis_mr:");
-            if is_lifecycle_pos && self.position_mgr.has_open_opportunity_position(&opp) {
-                warn!(
-                    instance = live_tag,
-                    route = %opp.route_key,
-                    net_edge_bps = %opp.net_edge_bps,
-                    "实盘信号被拦截：该币对已存在持仓（防重复开仓）"
-                );
-                continue;
-            }
-            if self.quant_engine.is_adverse_for_arbitrage(&opp, now_ms) {
-                warn!(
-                    instance = live_tag,
-                    route = %opp.route_key,
-                    net_edge_bps = %opp.net_edge_bps,
-                    "实盘信号被拦截：GBDT 毒流保护判定逆向行情"
-                );
-                continue;
-            }
-            if let Err(reason) = self
-                .risk_engine
-                .validate_opportunity(&opp, &self.store, &self.portfolio, now_ms)
+            if !self
+                .validate_live_execution_gates(&mut opp, live_tag, is_lifecycle_pos, now_ms)
+                .await
             {
-                warn!(
-                    instance = live_tag,
-                    route = %opp.route_key,
-                    net_edge_bps = %opp.net_edge_bps,
-                    reason = %reason,
-                    "实盘信号被风控引擎拦截"
-                );
-                continue;
-            }
-            if cfg.execution_mode == crate::config::ExecutionMode::Live
-                && !self.live_executor.align_live_opportunity_lots(&mut opp).await
-            {
-                warn!(
-                    instance = live_tag,
-                    route = %opp.route_key,
-                    notional_usd = %opp.notional_usd,
-                    "实盘信号被拦截：双边最小下单步长或最小名义金额对齐失败"
-                );
                 continue;
             }
 
@@ -592,25 +480,250 @@ impl WorkerExecutionNode {
                 "实盘信号通过全部门禁，开始下发真实订单"
             );
             let report = self.coordinator.execute_opportunity(&opp).await;
-            match report.status {
-                ExecutionStatus::Filled => {
-                    self.fills_total.fetch_add(1, Ordering::Relaxed);
-                    *self.realized_pnl_usd.write() += report.realized_pnl_usd;
-                    if is_lifecycle_pos {
-                        self.position_mgr
-                            .record_hedged_opportunity_entry(&opp, &report, &self.store);
-                    }
+            self.record_executed_opportunity_outcome(
+                &opp,
+                report,
+                matched_live_id.as_deref(),
+                is_lifecycle_pos,
+            );
+        }
+    }
+
+    /// 扫描分片套利与量化信号，并按当前租约范围与策略时间窗口完成过滤去重。
+    fn collect_candidate_opportunities(
+        &self,
+        dirty_symbols: &[String],
+        active_leases_opt: &Option<Vec<StrategyAssignmentLease>>,
+        now_ms: i64,
+    ) -> Vec<ArbitrageOpportunity> {
+        let cfg = self.config_mgr.get_arc();
+        let (mut opps, _panics) = self.strategy_engine.scan_dirty_batch_sandboxed(
+            dirty_symbols,
+            &self.cluster,
+            &cfg.strategies.triangular.cycles,
+            &self.store,
+            Some(&self.portfolio),
+            now_ms,
+        );
+        let quant_universe = self.build_quant_universe(active_leases_opt, &cfg.symbols);
+        if let Some((feature_snaps, quant_signals)) =
+            self.quant_engine
+                .poll_cycle(&quant_universe, &self.store, &cfg.exchanges, now_ms)
+        {
+            self.feature_collector
+                .ingest_snapshots(&feature_snaps, now_ms);
+            opps.extend(quant_signals);
+        }
+        if let Some(ref leases) = active_leases_opt {
+            opps.retain(|o| leases.iter().any(|l| lease_matches_opportunity(l, o)));
+            self.retain_deduplicated_lease_signals(&mut opps, now_ms);
+        }
+        opps
+    }
+
+    /// 构造量化因子扫描的 USDT 计价币对集合，优先收敛到当前激活租约绑定的币对。
+    fn build_quant_universe(
+        &self,
+        active_leases_opt: &Option<Vec<StrategyAssignmentLease>>,
+        fallback_symbols: &[String],
+    ) -> Vec<String> {
+        let Some(leases) = active_leases_opt.as_ref().filter(|l| !l.is_empty()) else {
+            return fallback_symbols.to_vec();
+        };
+        let mut syms = Vec::new();
+        for lease in leases.iter().filter(|l| l.enabled) {
+            for sym in &lease.symbols {
+                if sym.ends_with("/USDT") && !syms.contains(sym) {
+                    syms.push(sym.clone());
                 }
-                ExecutionStatus::RolledBack => {
-                    self.rollbacks_total.fetch_add(1, Ordering::Relaxed);
-                    *self.realized_pnl_usd.write() += report.realized_pnl_usd;
+            }
+        }
+        syms
+    }
+
+    /// 按策略时间尺度与净边际跳升幅度在集群租约模式下对候选信号做滑窗去重。
+    fn retain_deduplicated_lease_signals(
+        &self,
+        opps: &mut Vec<ArbitrageOpportunity>,
+        now_ms: i64,
+    ) {
+        let mut dedup = self.signal_dedup.lock();
+        opps.retain(|opp| {
+            let (win_ms, jump_bps) = Self::dedup_window_for_opportunity(opp);
+            if let Some(&(prev_ms, prev_bps)) = dedup.get(&opp.route_key) {
+                if now_ms.saturating_sub(prev_ms) < win_ms && (opp.net_edge_bps - prev_bps) < jump_bps {
+                    return false;
                 }
-                _ => {}
             }
-            if report.status != ExecutionStatus::RejectedByRisk {
-                self.oms.record_execution_attribution(&report);
-                self.outbox.enqueue_execution(report);
+            dedup.insert(opp.route_key.clone(), (now_ms, opp.net_edge_bps));
+            true
+        });
+    }
+
+    /// 根据机会路由前缀与策略类别返回去重滑窗毫秒数与最小边际跳变阈值（bps）。
+    fn dedup_window_for_opportunity(opp: &ArbitrageOpportunity) -> (i64, Decimal) {
+        if opp.route_key.starts_with("quant_xs:") {
+            (DEDUP_WINDOW_QUANT_XS_MS, dec!(4.0))
+        } else if opp.route_key.starts_with("quant_breakout:")
+            || opp.route_key.starts_with("quant_ml:")
+        {
+            (DEDUP_WINDOW_QUANT_BREAKOUT_MS, dec!(3.5))
+        } else if opp.route_key.starts_with("quant_hl_cascade:") {
+            (DEDUP_WINDOW_QUANT_HL_CASCADE_MS, dec!(3.0))
+        } else if opp.route_key.starts_with("quant_obi:") {
+            (DEDUP_WINDOW_QUANT_OBI_MS, dec!(2.5))
+        } else if opp.strategy == StrategyKind::FundingRate {
+            (DEDUP_WINDOW_FUNDING_MS, dec!(3.0))
+        } else {
+            (DEDUP_WINDOW_SPATIAL_MS, dec!(0.5))
+        }
+    }
+
+    /// 记录捕获到的候选机会计数，并将前若干条信号推入遥测发件箱及信号衰减探测器。
+    fn enqueue_detected_opportunities(&self, opps: &[ArbitrageOpportunity]) {
+        self.opportunities_detected
+            .fetch_add(opps.len() as u64, Ordering::Relaxed);
+        let has_rt = tokio::runtime::Handle::try_current().is_ok();
+        for opp in opps.iter().take(MAX_OUTBOX_LOGGED_OPPS_PER_BATCH) {
+            info!(
+                strategy = ?opp.strategy,
+                route = %opp.route_key,
+                net_edge_bps = %opp.net_edge_bps,
+                expected_profit_usd = %opp.expected_profit_usd,
+                "arb-worker 捕获到符合租约条件的实时套利/量化信号"
+            );
+            self.quant_engine.record_accepted_quant_signal(opp);
+            if self.outbox.enqueue_opportunity(opp.clone()) && has_rt {
+                spawn_worker_decay_probe(self.outbox.clone(), opp.clone(), self.store.clone());
             }
+        }
+    }
+
+    /// 匹配实盘租约、校验单策略剩余亏损保护预算，并按租约单笔名义金额缩放下单数量。
+    fn resolve_live_lease_and_scale(
+        &self,
+        opp: &mut ArbitrageOpportunity,
+        active_leases_opt: &Option<Vec<StrategyAssignmentLease>>,
+    ) -> Result<Option<String>, ()> {
+        let Some(ref leases) = active_leases_opt else {
+            return Ok(None);
+        };
+        let Some(lease) = leases.iter().find(|l| {
+            lease_matches_opportunity(l, opp)
+                && matches!(l.stage_key.as_str(), "canary_live" | "production_live")
+        }) else {
+            return Err(());
+        };
+        if self.is_lease_loss_budget_exhausted(&lease.instance_id) {
+            warn!(
+                instance = %lease.instance_id,
+                route = %opp.route_key,
+                "实盘信号被拦截：该策略本地剩余亏损保护预算已耗尽，等待控制面停机与止损收敛"
+            );
+            return Err(());
+        }
+        let canary_cap = Decimal::new(CANARY_LIVE_MAX_NOTIONAL_USD, 0);
+        let target_usd = if lease.stage_key == "canary_live" {
+            if lease.order_notional_usd > Decimal::ZERO {
+                lease.order_notional_usd.min(canary_cap)
+            } else {
+                canary_cap
+            }
+        } else if lease.order_notional_usd > Decimal::ZERO {
+            lease.order_notional_usd
+        } else {
+            opp.notional_usd
+        };
+        if target_usd > Decimal::ZERO && opp.notional_usd > Decimal::ZERO {
+            let scale = target_usd / opp.notional_usd;
+            opp.notional_usd = target_usd.round_dp(2);
+            opp.expected_profit_usd = (opp.expected_profit_usd * scale).round_dp(4);
+            for leg in &mut opp.legs {
+                leg.quantity = (leg.quantity * scale).round_dp(6);
+            }
+        }
+        Ok(Some(lease.instance_id.clone()))
+    }
+
+    /// 执行实盘下单前的毒流防护、防重复持仓、全局风控及双边最小步长对齐门禁。
+    async fn validate_live_execution_gates(
+        &self,
+        opp: &mut ArbitrageOpportunity,
+        live_tag: &str,
+        is_lifecycle_pos: bool,
+        now_ms: i64,
+    ) -> bool {
+        let exec_mode = self.config_mgr.get_arc().execution_mode;
+        let is_hl_maker = exec_mode == crate::config::ExecutionMode::Live
+            && opp.route_key.starts_with("maker_taker:")
+            && opp
+                .legs
+                .first()
+                .is_some_and(|l| l.exchange == crate::types::ExchangeId::Hyperliquid);
+        if is_hl_maker {
+            warn!(
+                instance = live_tag,
+                route = %opp.route_key,
+                "实盘信号被拦截：Hyperliquid 链上回报延迟高，禁止作为 Maker 被动挂单腿防逆向选择亏损"
+            );
+            return false;
+        }
+        if is_lifecycle_pos && self.position_mgr.has_open_opportunity_position(opp) {
+            warn!(instance = live_tag, route = %opp.route_key, "实盘信号被拦截：该币对已存在持仓");
+            return false;
+        }
+        if self.quant_engine.is_adverse_for_arbitrage(opp, now_ms) {
+            warn!(instance = live_tag, route = %opp.route_key, "实盘信号被拦截：GBDT 毒流保护判定逆向行情");
+            return false;
+        }
+        if let Err(reason) = self
+            .risk_engine
+            .validate_opportunity(opp, &self.store, &self.portfolio, now_ms)
+        {
+            warn!(instance = live_tag, route = %opp.route_key, reason = %reason, "实盘信号被风控引擎拦截");
+            return false;
+        }
+        if exec_mode == crate::config::ExecutionMode::Live
+            && !self.live_executor.align_live_opportunity_lots(opp).await
+        {
+            warn!(instance = live_tag, route = %opp.route_key, "实盘信号被拦截：双边最小步长或名义金额对齐失败");
+            return false;
+        }
+        true
+    }
+
+    /// 汇总实盘执行回报，更新成交统计、单策略窗口亏损预算、对冲持仓登记与遥测发件箱。
+    fn record_executed_opportunity_outcome(
+        &self,
+        opp: &ArbitrageOpportunity,
+        report: crate::types::ExecutionReport,
+        matched_live_id: Option<&str>,
+        is_lifecycle_pos: bool,
+    ) {
+        match report.status {
+            ExecutionStatus::Filled => {
+                self.fills_total.fetch_add(1, Ordering::Relaxed);
+                *self.realized_pnl_usd.write() += report.realized_pnl_usd;
+                if let Some(inst_id) = matched_live_id {
+                    self.record_lease_window_pnl(inst_id, report.realized_pnl_usd);
+                }
+                if is_lifecycle_pos {
+                    self.position_mgr
+                        .record_hedged_opportunity_entry(opp, &report, &self.store);
+                }
+            }
+            ExecutionStatus::RolledBack | ExecutionStatus::RollbackFailed => {
+                self.rollbacks_total.fetch_add(1, Ordering::Relaxed);
+                *self.realized_pnl_usd.write() += report.realized_pnl_usd;
+                if let Some(inst_id) = matched_live_id {
+                    self.record_lease_window_pnl(inst_id, report.realized_pnl_usd);
+                }
+            }
+            ExecutionStatus::RejectedByRisk => {}
+        }
+        if report.status != ExecutionStatus::RejectedByRisk {
+            self.oms.record_execution_attribution(&report);
+            self.outbox.enqueue_execution(report);
         }
     }
 

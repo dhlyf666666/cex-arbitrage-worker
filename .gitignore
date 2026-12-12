@@ -1,8 +1,35 @@
 /target
 **/*.rs.bk
 .env
+.env.*
+!.env.example
 .DS_Store
 *.log
+
+# Local agent / server reference notes
+AGENTS.md
+GEMINI.md
+.agents/
+
+# Secrets, keys & certificates
+cluster.env
+*.secret
+secrets.*
+credentials.*
+*credentials*.json
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+id_rsa
+id_rsa.*
+id_ed25519
+id_ed25519.*
+id_ecdsa
+id_ecdsa.*
+.idea/
 /logs/
 /data/
 .fleet-pids

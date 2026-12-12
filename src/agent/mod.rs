@@ -2,7 +2,7 @@ pub mod lease_fencer;
 pub mod outbox;
 pub mod sys_metrics;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -25,6 +25,41 @@ pub const CLUSTER_TOKEN_HEADER: &str = "x-cluster-node-token";
 pub const CLUSTER_TIMESTAMP_HEADER: &str = "x-cluster-timestamp";
 pub const CLUSTER_SIGNATURE_HEADER: &str = "x-cluster-signature";
 const ASTRALX_BOOK_MIRROR_DEPTH: usize = 5;
+const CONTROL_RPC_TIMEOUT_MS: u64 = 2_500;
+const CONTROL_HEARTBEAT_INTERVAL_MS: u64 = 1_500;
+
+/// 从控制面同步响应 JSON 中提取各策略租约的剩余亏损保护预算（兼容 `arb-types` 协议升级前后格式）。
+pub fn parse_sync_response_and_loss_budgets(
+    raw_val: serde_json::Value,
+) -> Result<(WorkerCommandSyncResponse, HashMap<String, rust_decimal::Decimal>), serde_json::Error> {
+    let mut budgets = HashMap::new();
+    if let Some(leases) = raw_val.get("assigned_leases").and_then(|v| v.as_array()) {
+        for item in leases {
+            let Some(inst_id) = item.get("instance_id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(rem_val) = item.get("remaining_loss_budget_usd") else {
+                continue;
+            };
+            if rem_val.is_null() {
+                continue;
+            }
+            let parsed = rem_val
+                .as_str()
+                .and_then(|s| s.parse::<rust_decimal::Decimal>().ok())
+                .or_else(|| {
+                    rem_val
+                        .as_f64()
+                        .and_then(rust_decimal::Decimal::from_f64_retain)
+                });
+            if let Some(dec_budget) = parsed {
+                budgets.insert(inst_id.to_string(), dec_budget);
+            }
+        }
+    }
+    let sync = serde_json::from_value::<WorkerCommandSyncResponse>(raw_val)?;
+    Ok((sync, budgets))
+}
 
 /// 为发往控制面的内部 RPC 请求附加常量时间节点令牌与 `±30s` 时间窗防重放 `HMAC-SHA-256` 签名头。
 fn attach_cluster_hmac_headers(
@@ -97,7 +132,7 @@ pub struct WorkerAgentConfig {
     pub tags: Vec<String>,
 }
 
-/// Autonomous Control-Plane lease synchronization, live RTT heartbeat, & resilient outbox telemetry agent.
+/// 启动控制面租约同步、实时交易所 RTT 心跳与可靠发件箱遥测推送守护协程。
 pub fn spawn_worker_control_agent(
     cfg: WorkerAgentConfig,
     node: WorkerExecutionNode,
@@ -109,18 +144,13 @@ pub fn spawn_worker_control_agent(
 
     tokio::spawn(async move {
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_millis(2_500))
+            .timeout(Duration::from_millis(CONTROL_RPC_TIMEOUT_MS))
             .build()
             .unwrap_or_default();
-
         let base = cfg.control_url.trim_end_matches('/').to_string();
-        let reg_url = format!("{}/api/v1/cluster/internal/register", base);
-        let hb_url = format!("{}/api/v1/cluster/internal/heartbeat", base);
-        let tel_url = format!("{}/api/v1/cluster/internal/telemetry", base);
-
         let mut registered = false;
         let mut tick_seq = 0u64;
-        let mut ticker = tokio::time::interval(Duration::from_millis(1_500));
+        let mut ticker = tokio::time::interval(Duration::from_millis(CONTROL_HEARTBEAT_INTERVAL_MS));
 
         loop {
             tokio::select! {
@@ -129,189 +159,247 @@ pub fn spawn_worker_control_agent(
                     tick_seq = tick_seq.wrapping_add(1);
                     let now_ms = Utc::now().timestamp_millis();
                     let live_latencies = rtt_prober.snapshot();
-
                     if !registered {
-                        let reg_payload = WorkerRegisterRequest {
-                            node_id: cfg.node_id.clone(),
-                            hostname: cfg.hostname.clone(),
-                            region: cfg.region.clone(),
-                            zone: cfg.zone.clone(),
-                            listen_addr: cfg.listen_addr.clone(),
-                            worker_shards: cfg.worker_shards,
-                            venue_latencies: live_latencies,
-                            tags: cfg.tags.clone(),
-                            binary_version: env!("CARGO_PKG_VERSION").to_string(),
-                        };
-                        match attach_cluster_hmac_headers(
-                            client.post(&reg_url),
-                            &cfg.cluster_secret,
-                            "POST",
-                            "/api/v1/cluster/internal/register",
+                        registered = try_register_with_control_plane(
+                            &client,
+                            &base,
+                            &cfg,
+                            &node,
+                            live_latencies,
                         )
-                            .json(&reg_payload)
-                            .send()
-                            .await
-                        {
-                            Ok(resp) if resp.status().is_success() => {
-                                if let Ok(sync) = resp.json::<WorkerCommandSyncResponse>().await {
-                                    registered = true;
-                                    node.fencer.acquire_or_renew(sync.node_lease_epoch, sync.lease_expires_at_ms);
-                                    apply_control_plane_sync(&node, &sync);
-                                    info!(
-                                        node_id = %cfg.node_id,
-                                        epoch = sync.node_lease_epoch,
-                                        leased_strategies = sync.assigned_leases.len(),
-                                        "Registered with arb-admin-api and acquired monotonic fencing lease"
-                                    );
-                                }
-                            }
-                            Ok(resp) => {
-                                warn!(node_id = %cfg.node_id, status = %resp.status(), "Control-Plane registration rejected");
-                            }
-                            Err(err) => {
-                                warn!(node_id = %cfg.node_id, error = %err, "Waiting for arb-admin-api at {}", base);
-                            }
-                        }
-                    } else {
-                        // 1. Flush buffered Outbox fills/opportunities or periodic AstralX top-5 orderbook mirror
-                        let has_outbox = !node.outbox.is_empty();
-                        let (venue_books, venue_funding, feature_store_status) =
-                            if tick_seq.is_multiple_of(2) {
-                                let (b, f) = collect_mirrored_astralx_feeds(&node);
-                                (b, f, Some(node.feature_store_status()))
-                            } else {
-                                (Vec::new(), Vec::new(), None)
-                            };
-                        if has_outbox
-                            || !venue_books.is_empty()
-                            || !venue_funding.is_empty()
-                            || feature_store_status.is_some()
-                        {
-                            let (batch_opps, batch_execs) = if has_outbox {
-                                node.outbox.pending_batch()
-                            } else {
-                                (Vec::new(), Vec::new())
-                            };
-                            let decay_samples = if has_outbox {
-                                node.outbox.pending_decay_samples()
-                            } else {
-                                Vec::new()
-                            };
-                            let sent_opps = batch_opps.len();
-                            let sent_execs = batch_execs.len();
-                            let sent_decays = decay_samples.len();
-                            let tel_req = WorkerTelemetryOutbound {
-                                base: WorkerTelemetryPushRequest {
-                                    node_id: cfg.node_id.clone(),
-                                    node_lease_epoch: node.fencer.current_epoch(),
-                                    opportunities: batch_opps,
-                                    executions: batch_execs,
-                                    realized_pnl_usd: node.cumulative_pnl_usd(),
-                                    current_exposure_usd: node
-                                        .portfolio
-                                        .total_perp_exposure_usd(&node.store)
-                                        .round_dp(2),
-                                    processed_ticks_total: node.processed_ticks_total(),
-                                    active_ws_streams: node.active_ws_streams_count(),
-                                },
-                                venue_books,
-                                venue_funding,
-                                decay_samples,
-                                feature_store_status,
-                            };
-
-                            if let Ok(resp) = attach_cluster_hmac_headers(
-                                client.post(&tel_url),
-                                &cfg.cluster_secret,
-                                "POST",
-                                "/api/v1/cluster/internal/telemetry",
-                            )
-                                .json(&tel_req)
-                                .send()
-                                .await
-                            {
-                                if let Ok(ack) = resp.json::<WorkerTelemetryAckResponse>().await {
-                                    if ack.ok {
-                                        if has_outbox {
-                                            node.outbox.clear_flushed_counts(
-                                                sent_opps,
-                                                sent_execs,
-                                                sent_decays,
-                                            );
-                                        }
-                                    } else if ack.stale_lease_fenced {
-                                        warn!(
-                                            node_id = %cfg.node_id,
-                                            stale_epoch = node.fencer.current_epoch(),
-                                            expected = ack.expected_lease_epoch,
-                                            "SPLIT-BRAIN FENCE: Stale lease epoch rejected (HTTP 409)! Entering Safe-Hold and re-registering."
-                                        );
-                                        node.fencer.fence_immediately();
-                                        node.set_paused(true);
-                                        node.set_leased_instances(Vec::new());
-                                        node.outbox.clear_flushed();
-                                        registered = false;
-                                    }
-                                }
-                            }
-                        }
-
-                        // 2. Heartbeat & Lease Renewal (includes live multi-core shard & sandbox telemetry)
-                        let (cpu_usage_pct, memory_mb) = sample_os_process_metrics();
-                        let hb_req = WorkerHeartbeatRequest {
-                            node_id: cfg.node_id.clone(),
-                            cpu_usage_pct,
-                            memory_mb,
-                            worker_shards: node.cluster.shard_count(),
-                            active_ws_streams: node.active_ws_streams_count(),
-                            venue_latencies: live_latencies,
-                            processed_ticks_total: node.processed_ticks_total(),
-                            opportunities_total: node.opportunities_total(),
-                            fills_total: node.fills_total(),
-                            realized_pnl_usd: node.cumulative_pnl_usd(),
-                            current_exposure_usd: node.portfolio.total_perp_exposure_usd(&node.store).round_dp(2),
-                            outbox_buffered: node.outbox.len(),
-                            in_flight_legs: 0,
-                            shard_runtime: Some(node.cluster.snapshot()),
-                        };
-
-                        match attach_cluster_hmac_headers(
-                            client.post(&hb_url),
-                            &cfg.cluster_secret,
-                            "POST",
-                            "/api/v1/cluster/internal/heartbeat",
-                        )
-                            .json(&hb_req)
-                            .send()
-                            .await
-                        {
-                            Ok(resp) if resp.status().is_success() => {
-                                if let Ok(sync) = resp.json::<WorkerCommandSyncResponse>().await {
-                                    node.fencer.acquire_or_renew(sync.node_lease_epoch, sync.lease_expires_at_ms);
-                                    apply_control_plane_sync(&node, &sync);
-                                }
-                            }
-                            Ok(_) => {
-                                registered = false;
-                            }
-                            Err(_) => {
-                                if !node.fencer.is_lease_valid(now_ms) {
-                                    if !node.is_paused() {
-                                        warn!(
-                                            node_id = %cfg.node_id,
-                                            "Lease TTL expired while Control-Plane unreachable -> Autonomous Safe-Hold engaged!"
-                                        );
-                                    }
-                                    node.set_paused(true);
-                                    node.set_leased_instances(Vec::new());
-                                }
-                            }
-                        }
+                        .await;
+                        continue;
                     }
+                    if flush_worker_telemetry_step(&client, &base, &cfg, &node, tick_seq).await {
+                        registered = false;
+                        continue;
+                    }
+                    registered = send_worker_heartbeat_step(
+                        &client,
+                        &base,
+                        &cfg,
+                        &node,
+                        live_latencies,
+                        now_ms,
+                    )
+                    .await;
                 }
             }
         }
     })
+}
+
+/// 向控制面发起首次或重连注册，获取防脑裂单调租约代次并同步策略租约及单策略亏损预算。
+async fn try_register_with_control_plane(
+    client: &reqwest::Client,
+    base: &str,
+    cfg: &WorkerAgentConfig,
+    node: &WorkerExecutionNode,
+    live_latencies: Vec<crate::types::VenueLatencyProbe>,
+) -> bool {
+    let reg_url = format!("{}/api/v1/cluster/internal/register", base);
+    let reg_payload = WorkerRegisterRequest {
+        node_id: cfg.node_id.clone(),
+        hostname: cfg.hostname.clone(),
+        region: cfg.region.clone(),
+        zone: cfg.zone.clone(),
+        listen_addr: cfg.listen_addr.clone(),
+        worker_shards: cfg.worker_shards,
+        venue_latencies: live_latencies,
+        tags: cfg.tags.clone(),
+        binary_version: env!("CARGO_PKG_VERSION").to_string(),
+    };
+    let resp_res = attach_cluster_hmac_headers(
+        client.post(&reg_url),
+        &cfg.cluster_secret,
+        "POST",
+        "/api/v1/cluster/internal/register",
+    )
+    .json(&reg_payload)
+    .send()
+    .await;
+    match resp_res {
+        Ok(resp) if resp.status().is_success() => {
+            if let Ok(raw_val) = resp.json::<serde_json::Value>().await {
+                if let Ok((sync, budgets)) = parse_sync_response_and_loss_budgets(raw_val) {
+                    node.fencer
+                        .acquire_or_renew(sync.node_lease_epoch, sync.lease_expires_at_ms);
+                    apply_control_plane_sync(node, &sync);
+                    node.sync_lease_loss_budgets(budgets, node.outbox.is_empty());
+                    info!(
+                        node_id = %cfg.node_id,
+                        epoch = sync.node_lease_epoch,
+                        leased_strategies = sync.assigned_leases.len(),
+                        "Registered with arb-admin-api and acquired monotonic fencing lease"
+                    );
+                    return true;
+                }
+            }
+            false
+        }
+        Ok(resp) => {
+            warn!(node_id = %cfg.node_id, status = %resp.status(), "Control-Plane registration rejected");
+            false
+        }
+        Err(err) => {
+            warn!(node_id = %cfg.node_id, error = %err, "Waiting for arb-admin-api at {}", base);
+            false
+        }
+    }
+}
+
+/// 推送发件箱缓存的机会/成交回报及周期性盘口特征镜像；若触发防脑裂隔离则返回 `true` 通知重新注册。
+async fn flush_worker_telemetry_step(
+    client: &reqwest::Client,
+    base: &str,
+    cfg: &WorkerAgentConfig,
+    node: &WorkerExecutionNode,
+    tick_seq: u64,
+) -> bool {
+    let has_outbox = !node.outbox.is_empty();
+    let (venue_books, venue_funding, feature_store_status) = if tick_seq.is_multiple_of(2) {
+        let (b, f) = collect_mirrored_astralx_feeds(node);
+        (b, f, Some(node.feature_store_status()))
+    } else {
+        (Vec::new(), Vec::new(), None)
+    };
+    if !has_outbox
+        && venue_books.is_empty()
+        && venue_funding.is_empty()
+        && feature_store_status.is_none()
+    {
+        return false;
+    }
+    let (batch_opps, batch_execs) = if has_outbox {
+        node.outbox.pending_batch()
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let decay_samples = if has_outbox {
+        node.outbox.pending_decay_samples()
+    } else {
+        Vec::new()
+    };
+    let (sent_opps, sent_execs, sent_decays) =
+        (batch_opps.len(), batch_execs.len(), decay_samples.len());
+    let tel_req = WorkerTelemetryOutbound {
+        base: WorkerTelemetryPushRequest {
+            node_id: cfg.node_id.clone(),
+            node_lease_epoch: node.fencer.current_epoch(),
+            opportunities: batch_opps,
+            executions: batch_execs,
+            realized_pnl_usd: node.cumulative_pnl_usd(),
+            current_exposure_usd: node.portfolio.total_perp_exposure_usd(&node.store).round_dp(2),
+            processed_ticks_total: node.processed_ticks_total(),
+            active_ws_streams: node.active_ws_streams_count(),
+        },
+        venue_books,
+        venue_funding,
+        decay_samples,
+        feature_store_status,
+    };
+    let tel_url = format!("{}/api/v1/cluster/internal/telemetry", base);
+    let Ok(resp) = attach_cluster_hmac_headers(
+        client.post(&tel_url),
+        &cfg.cluster_secret,
+        "POST",
+        "/api/v1/cluster/internal/telemetry",
+    )
+    .json(&tel_req)
+    .send()
+    .await
+    else {
+        return false;
+    };
+    let Ok(ack) = resp.json::<WorkerTelemetryAckResponse>().await else {
+        return false;
+    };
+    if ack.ok {
+        if has_outbox {
+            node.outbox
+                .clear_flushed_counts(sent_opps, sent_execs, sent_decays);
+        }
+        return false;
+    }
+    if ack.stale_lease_fenced {
+        warn!(
+            node_id = %cfg.node_id,
+            stale_epoch = node.fencer.current_epoch(),
+            expected = ack.expected_lease_epoch,
+            "SPLIT-BRAIN FENCE: Stale lease epoch rejected (HTTP 409)! Entering Safe-Hold and re-registering."
+        );
+        node.fencer.fence_immediately();
+        node.set_paused(true);
+        node.set_leased_instances(Vec::new());
+        node.outbox.clear_flushed();
+        return true;
+    }
+    false
+}
+
+/// 发送节点心跳续租请求并刷新策略租约与单策略剩余亏损预算；控制面失联且租约过期时自动进入安全暂停。
+async fn send_worker_heartbeat_step(
+    client: &reqwest::Client,
+    base: &str,
+    cfg: &WorkerAgentConfig,
+    node: &WorkerExecutionNode,
+    live_latencies: Vec<crate::types::VenueLatencyProbe>,
+    now_ms: i64,
+) -> bool {
+    let hb_url = format!("{}/api/v1/cluster/internal/heartbeat", base);
+    let (cpu_usage_pct, memory_mb) = sample_os_process_metrics();
+    let hb_req = WorkerHeartbeatRequest {
+        node_id: cfg.node_id.clone(),
+        cpu_usage_pct,
+        memory_mb,
+        worker_shards: node.cluster.shard_count(),
+        active_ws_streams: node.active_ws_streams_count(),
+        venue_latencies: live_latencies,
+        processed_ticks_total: node.processed_ticks_total(),
+        opportunities_total: node.opportunities_total(),
+        fills_total: node.fills_total(),
+        realized_pnl_usd: node.cumulative_pnl_usd(),
+        current_exposure_usd: node.portfolio.total_perp_exposure_usd(&node.store).round_dp(2),
+        outbox_buffered: node.outbox.len(),
+        in_flight_legs: 0,
+        shard_runtime: Some(node.cluster.snapshot()),
+    };
+    let resp_res = attach_cluster_hmac_headers(
+        client.post(&hb_url),
+        &cfg.cluster_secret,
+        "POST",
+        "/api/v1/cluster/internal/heartbeat",
+    )
+    .json(&hb_req)
+    .send()
+    .await;
+    match resp_res {
+        Ok(resp) if resp.status().is_success() => {
+            if let Ok(raw_val) = resp.json::<serde_json::Value>().await {
+                if let Ok((sync, budgets)) = parse_sync_response_and_loss_budgets(raw_val) {
+                    node.fencer
+                        .acquire_or_renew(sync.node_lease_epoch, sync.lease_expires_at_ms);
+                    apply_control_plane_sync(node, &sync);
+                    node.sync_lease_loss_budgets(budgets, node.outbox.is_empty());
+                }
+            }
+            true
+        }
+        Ok(_) => false,
+        Err(_) => {
+            if !node.fencer.is_lease_valid(now_ms) {
+                if !node.is_paused() {
+                    warn!(
+                        node_id = %cfg.node_id,
+                        "Lease TTL expired while Control-Plane unreachable -> Autonomous Safe-Hold engaged!"
+                    );
+                }
+                node.set_paused(true);
+                node.set_leased_instances(Vec::new());
+            }
+            true
+        }
+    }
 }
 
 pub fn apply_control_plane_sync(node: &WorkerExecutionNode, sync: &WorkerCommandSyncResponse) {
